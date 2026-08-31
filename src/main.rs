@@ -64,10 +64,10 @@ impl Default for NetMonitorConfig {
             show_vpn: false,
             show_public_ip: true,
             show_local_ip: false,
-            network_accent: true,      // Accent
-            vpn_accent: false,         // Default
-            public_ip_accent: true,    // Accent
-            local_ip_accent: false,    // Default
+            network_accent: true,
+            vpn_accent: false,
+            public_ip_accent: true,
+            local_ip_accent: false,
         }
     }
 }
@@ -137,7 +137,7 @@ pub struct Window {
     last_ip_refresh: Instant,
     refresh_in_progress: bool,
     vpn_active: bool,
-    advanced_expanded: bool,  // UI state only, not persisted
+    advanced_expanded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -204,7 +204,7 @@ impl cosmic::Application for Window {
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
             refresh_in_progress: false,
             vpn_active,
-            advanced_expanded: false,  // Always start collapsed
+            advanced_expanded: false,
         };
 
         let initial_tasks = cosmic::Task::batch(vec![
@@ -230,21 +230,18 @@ impl cosmic::Application for Window {
         let mut network_elements: Vec<Element<'_, Message>> = Vec::new();
         let mut ip_elements: Vec<Element<'_, Message>> = Vec::new();
         
-        // Build network widget
         if self.config.show_network || self.config.show_vpn {
             if let Some(el) = self.build_network_widget() {
                 network_elements.push(el);
             }
         }
         
-        // Build IP widget
         if self.config.show_public_ip || self.config.show_local_ip {
             if let Some(el) = self.build_ip_widget() {
                 ip_elements.push(el);
             }
         }
         
-        // FALLBACK: If nothing would be visible, show placeholder
         let nothing_visible = network_elements.is_empty() && ip_elements.is_empty();
         
         let content: Element<'_, Message> = if nothing_visible {
@@ -260,7 +257,7 @@ impl cosmic::Application for Window {
                         elements.push(ip_elements.remove(0));
                     }
                     if elements.len() == 2 {
-                        widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
+                        widget::row![elements.remove(0), widget::text(" | "), elements.remove(0)].into()
                     } else if elements.len() == 1 {
                         elements.remove(0)
                     } else {
@@ -276,7 +273,7 @@ impl cosmic::Application for Window {
                         elements.push(network_elements.remove(0));
                     }
                     if elements.len() == 2 {
-                        widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
+                        widget::row![elements.remove(0), widget::text(" | "), elements.remove(0)].into()
                     } else if elements.len() == 1 {
                         elements.remove(0)
                     } else {
@@ -295,14 +292,12 @@ impl cosmic::Application for Window {
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
         
-        // Header (no close button)
         let header = widget::row![
             widget::text::heading("Network Info"),
             widget::Space::new().width(Length::Fill),
         ]
         .align_y(Alignment::Center);
         
-        // Toggles Section (no title)
         let toggles_section = settings::section()
             .add(settings::item::builder("Network connection(s)")
                 .toggler(self.config.show_network, |_| Message::ToggleShowNetwork))
@@ -313,7 +308,6 @@ impl cosmic::Application for Window {
             .add(settings::item::builder("Local IP address")
                 .toggler(self.config.show_local_ip, |_| Message::ToggleShowLocalIp));
         
-        // Advanced Settings (Collapsible)
         static LAYOUT_NAMES: &[&str] = &[
             "Network | IP",
             "IP | Network",
@@ -404,7 +398,6 @@ impl cosmic::Application for Window {
         )
         .padding([spacing.space_s, 0]);
         
-        // Main content
         let content = widget::Column::new()
             .push(header)
             .push(toggles_section)
@@ -474,12 +467,12 @@ impl cosmic::Application for Window {
                     get_popup(popup_settings)
                 };
             }
-			Message::PopupClosed(id) => {
-    			if self.popup.as_ref() == Some(&id) {
-        			self.popup = None;
-        			self.advanced_expanded = false;  // Reset to collapsed when closing
-    			}
-			}
+            Message::PopupClosed(id) => {
+                if self.popup.as_ref() == Some(&id) {
+                    self.popup = None;
+                    self.advanced_expanded = false;
+                }
+            }
             Message::SelectLayout(layout) => {
                 self.config.layout = layout;
                 self.save_config();
@@ -522,7 +515,6 @@ impl cosmic::Application for Window {
             }
             Message::ToggleAdvancedSection => {
                 self.advanced_expanded = !self.advanced_expanded;
-                // Not persisted - UI state only
             }
             Message::RefreshNetwork => {
                 if self.last_network_refresh.elapsed() >= NETWORK_REFRESH_INTERVAL {
@@ -625,8 +617,14 @@ impl Window {
         
         if parts.is_empty() {
             None
+        } else if parts.len() == 2 {
+            Some(widget::row![
+                parts.remove(0),
+                widget::text("   "),
+                parts.remove(0)
+            ].into())
         } else {
-            Some(widget::Row::with_children(parts).spacing(8).into())
+            Some(parts.remove(0))
         }
     }
     
@@ -637,7 +635,6 @@ impl Window {
         
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
         
-        // Build elements based on config order
         let show_local_first = self.config.ip_order == IpOrder::LocalThenPublic;
         
         if show_local_first && self.config.show_local_ip {
@@ -672,7 +669,7 @@ impl Window {
         } else if parts.len() == 2 {
             Some(widget::row![
                 parts.remove(0),
-                widget::text(" | "),
+                widget::text("   "),
                 parts.remove(0)
             ].into())
         } else {
@@ -980,6 +977,7 @@ async fn fetch_desec_ip() -> Result<String, &'static str> {
         Err("Invalid IP")
     }
 }
+
 async fn fetch_mullvad_ip() -> Result<String, &'static str> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -992,7 +990,6 @@ async fn fetch_mullvad_ip() -> Result<String, &'static str> {
         .await
         .map_err(|_| "Request failed")?;
     
-    // Add this for logging purposes:
     if response.status() == 429 {
         return Err("Rate limited");
     }
