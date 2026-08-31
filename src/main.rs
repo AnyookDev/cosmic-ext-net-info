@@ -53,7 +53,6 @@ pub struct NetMonitorConfig {
     pub vpn_accent: bool,
     pub public_ip_accent: bool,
     pub local_ip_accent: bool,
-    pub advanced_expanded: bool,
 }
 
 impl Default for NetMonitorConfig {
@@ -65,11 +64,10 @@ impl Default for NetMonitorConfig {
             show_vpn: true,
             show_public_ip: true,
             show_local_ip: false,
-            network_accent: true,
-            vpn_accent: true,
-            public_ip_accent: true,
-            local_ip_accent: true,
-            advanced_expanded: false,
+            network_accent: true,      // Accent
+            vpn_accent: false,         // Default
+            public_ip_accent: true,    // Accent
+            local_ip_accent: false,    // Default
         }
     }
 }
@@ -139,6 +137,7 @@ pub struct Window {
     last_ip_refresh: Instant,
     refresh_in_progress: bool,
     vpn_active: bool,
+    advanced_expanded: bool,  // UI state only, not persisted
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +204,7 @@ impl cosmic::Application for Window {
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
             refresh_in_progress: false,
             vpn_active,
+            advanced_expanded: false,  // Always start collapsed
         };
 
         let initial_tasks = cosmic::Task::batch(vec![
@@ -225,72 +225,72 @@ impl cosmic::Application for Window {
     fn on_close_requested(&self, id: Id) -> Option<Message> {
         Some(Message::PopupClosed(id))
     }
-fn view(&self) -> Element<'_, Message> {
-    let mut network_elements: Vec<Element<'_, Message>> = Vec::new();
-    let mut ip_elements: Vec<Element<'_, Message>> = Vec::new();
-    
-    // Build network widget
-    if self.config.show_network || self.config.show_vpn {
-        if let Some(el) = self.build_network_widget() {
-            network_elements.push(el);
-        }
-    }
-    
-    // Build IP widget
-    if self.config.show_public_ip || self.config.show_local_ip {
-        if let Some(el) = self.build_ip_widget() {
-            ip_elements.push(el);
-        }
-    }
-    
-    // FALLBACK: If nothing would be visible, show placeholder
-    let nothing_visible = network_elements.is_empty() && ip_elements.is_empty();
-    
-    let content: Element<'_, Message> = if nothing_visible {
-        // Show ellipsis or network icon as placeholder
-        widget::text("⋯").into()
-    } else {
-        match self.config.layout {
-            LayoutPreset::NetworkThenIp => {
-                let mut elements = Vec::new();
-                if !network_elements.is_empty() {
-                    elements.push(network_elements.remove(0));
-                }
-                if !ip_elements.is_empty() {
-                    elements.push(ip_elements.remove(0));
-                }
-                if elements.len() == 2 {
-                    widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
-                } else if elements.len() == 1 {
-                    elements.remove(0)
-                } else {
-                    widget::text("").into()
-                }
-            }
-            LayoutPreset::IpThenNetwork => {
-                let mut elements = Vec::new();
-                if !ip_elements.is_empty() {
-                    elements.push(ip_elements.remove(0));
-                }
-                if !network_elements.is_empty() {
-                    elements.push(network_elements.remove(0));
-                }
-                if elements.len() == 2 {
-                    widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
-                } else if elements.len() == 1 {
-                    elements.remove(0)
-                } else {
-                    widget::text("").into()
-                }
+
+    fn view(&self) -> Element<'_, Message> {
+        let mut network_elements: Vec<Element<'_, Message>> = Vec::new();
+        let mut ip_elements: Vec<Element<'_, Message>> = Vec::new();
+        
+        // Build network widget
+        if self.config.show_network || self.config.show_vpn {
+            if let Some(el) = self.build_network_widget() {
+                network_elements.push(el);
             }
         }
-    };
-    
-    widget::autosize::autosize(
-        widget::mouse_area(content).on_press(Message::TogglePopup),
-        widget::Id::unique()
-    ).into()
-}
+        
+        // Build IP widget
+        if self.config.show_public_ip || self.config.show_local_ip {
+            if let Some(el) = self.build_ip_widget() {
+                ip_elements.push(el);
+            }
+        }
+        
+        // FALLBACK: If nothing would be visible, show placeholder
+        let nothing_visible = network_elements.is_empty() && ip_elements.is_empty();
+        
+        let content: Element<'_, Message> = if nothing_visible {
+            widget::text("⋯").into()
+        } else {
+            match self.config.layout {
+                LayoutPreset::NetworkThenIp => {
+                    let mut elements = Vec::new();
+                    if !network_elements.is_empty() {
+                        elements.push(network_elements.remove(0));
+                    }
+                    if !ip_elements.is_empty() {
+                        elements.push(ip_elements.remove(0));
+                    }
+                    if elements.len() == 2 {
+                        widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
+                    } else if elements.len() == 1 {
+                        elements.remove(0)
+                    } else {
+                        widget::text("").into()
+                    }
+                }
+                LayoutPreset::IpThenNetwork => {
+                    let mut elements = Vec::new();
+                    if !ip_elements.is_empty() {
+                        elements.push(ip_elements.remove(0));
+                    }
+                    if !network_elements.is_empty() {
+                        elements.push(network_elements.remove(0));
+                    }
+                    if elements.len() == 2 {
+                        widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
+                    } else if elements.len() == 1 {
+                        elements.remove(0)
+                    } else {
+                        widget::text("").into()
+                    }
+                }
+            }
+        };
+        
+        widget::autosize::autosize(
+            widget::mouse_area(content).on_press(Message::TogglePopup),
+            widget::Id::unique()
+        ).into()
+    }
 
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
@@ -304,9 +304,9 @@ fn view(&self) -> Element<'_, Message> {
         
         // Toggles Section (no title)
         let toggles_section = settings::section()
-            .add(settings::item::builder("Network connection name")
+            .add(settings::item::builder("Network connection(s)")
                 .toggler(self.config.show_network, |_| Message::ToggleShowNetwork))
-            .add(settings::item::builder("VPN tunnel name")
+            .add(settings::item::builder("VPN tunnel(s)")
                 .toggler(self.config.show_vpn, |_| Message::ToggleShowVpn))
             .add(settings::item::builder("Public IP address")
                 .toggler(self.config.show_public_ip, |_| Message::ToggleShowPublicIp))
@@ -384,7 +384,7 @@ fn view(&self) -> Element<'_, Message> {
                         widget::row![
                             widget::text("Advanced Settings"),
                             widget::Space::new().width(Length::Fill),
-                            widget::icon::from_name(if self.config.advanced_expanded {
+                            widget::icon::from_name(if self.advanced_expanded {
                                 "pan-down-symbolic"
                             } else {
                                 "pan-end-symbolic"
@@ -395,7 +395,7 @@ fn view(&self) -> Element<'_, Message> {
                     .on_press(Message::ToggleAdvancedSection)
                     .width(Length::Fill)
                 )
-                .push_maybe(if self.config.advanced_expanded {
+                .push_maybe(if self.advanced_expanded {
                     Some(advanced_content)
                 } else {
                     None
@@ -474,11 +474,12 @@ fn view(&self) -> Element<'_, Message> {
                     get_popup(popup_settings)
                 };
             }
-            Message::PopupClosed(id) => {
-                if self.popup.as_ref() == Some(&id) {
-                    self.popup = None;
-                }
-            }
+			Message::PopupClosed(id) => {
+    			if self.popup.as_ref() == Some(&id) {
+        			self.popup = None;
+        			self.advanced_expanded = false;  // Reset to collapsed when closing
+    			}
+			}
             Message::SelectLayout(layout) => {
                 self.config.layout = layout;
                 self.save_config();
@@ -520,8 +521,8 @@ fn view(&self) -> Element<'_, Message> {
                 self.save_config();
             }
             Message::ToggleAdvancedSection => {
-                self.config.advanced_expanded = !self.config.advanced_expanded;
-                self.save_config();
+                self.advanced_expanded = !self.advanced_expanded;
+                // Not persisted - UI state only
             }
             Message::RefreshNetwork => {
                 if self.last_network_refresh.elapsed() >= NETWORK_REFRESH_INTERVAL {
