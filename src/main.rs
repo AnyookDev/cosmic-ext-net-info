@@ -1,94 +1,78 @@
 use cosmic::app::Core;
 use cosmic::cosmic_config::{self, cosmic_config_derive::CosmicConfigEntry, CosmicConfigEntry};
 use cosmic::iced::platform_specific::shell::commands::popup::{destroy_popup, get_popup};
-use cosmic::iced::{window::Id, Alignment, Limits, Subscription};
+use cosmic::iced::{window::Id, Alignment, Length, Limits, Subscription};
 use cosmic::iced::futures::SinkExt;
 use cosmic::prelude::*;
-use cosmic::widget;
+use cosmic::widget::{self, settings};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use tokio::time;
 
-const APP_ID: &str = "com.example.CosmicNetMonitor";
+const APP_ID: &str = "com.example.CosmicNetInfo";
 const NETWORK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const PUBLIC_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-// ============== Configuration ==============
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DisplayMode {
-    NetworkIp,
-    IpNetwork,
-    NetworkOnly,
-    IpOnly,
+pub enum LayoutPreset {
+    NetworkThenIp,
+    IpThenNetwork,
 }
 
-impl Default for DisplayMode {
+impl Default for LayoutPreset {
     fn default() -> Self {
-        DisplayMode::NetworkIp
+        LayoutPreset::NetworkThenIp
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum IpDisplayMode {
-    PublicLocal,
-    LocalPublic,
-    PublicOnly,
-    LocalOnly,
+pub enum IpOrder {
+    LocalThenPublic,
+    PublicThenLocal,
 }
 
-impl Default for IpDisplayMode {
+impl Default for IpOrder {
     fn default() -> Self {
-        IpDisplayMode::PublicLocal
-    }
-}
-
-impl IpDisplayMode {
-    pub fn shows_public(&self) -> bool {
-        matches!(self, IpDisplayMode::PublicLocal | IpDisplayMode::LocalPublic | IpDisplayMode::PublicOnly)
-    }
-    
-    pub fn shows_local(&self) -> bool {
-        matches!(self, IpDisplayMode::PublicLocal | IpDisplayMode::LocalPublic | IpDisplayMode::LocalOnly)
-    }
-    
-    pub fn public_first(&self) -> bool {
-        matches!(self, IpDisplayMode::PublicLocal)
+        IpOrder::PublicThenLocal
     }
 }
 
 #[derive(Debug, Clone, CosmicConfigEntry, PartialEq)]
-#[version = 1]
+#[version = 2]
 pub struct NetMonitorConfig {
-    // Main display mode
-    pub display_mode: DisplayMode,
-    // IP display mode (when showing IP section)
-    pub ip_display_mode: IpDisplayMode,
-    // Accent colors
+    pub layout: LayoutPreset,
+    pub ip_order: IpOrder,
+    pub show_network: bool,
+    pub show_vpn: bool,
+    pub show_public_ip: bool,
+    pub show_local_ip: bool,
     pub network_accent: bool,
     pub vpn_accent: bool,
     pub public_ip_accent: bool,
     pub local_ip_accent: bool,
+    pub advanced_expanded: bool,
 }
 
 impl Default for NetMonitorConfig {
     fn default() -> Self {
         Self {
-            display_mode: DisplayMode::default(),
-            ip_display_mode: IpDisplayMode::default(),
+            layout: LayoutPreset::default(),
+            ip_order: IpOrder::default(),
+            show_network: true,
+            show_vpn: true,
+            show_public_ip: true,
+            show_local_ip: false,
             network_accent: true,
             vpn_accent: true,
             public_ip_accent: true,
             local_ip_accent: true,
+            advanced_expanded: false,
         }
     }
 }
-
-// ============== Data Structures ==============
 
 #[derive(Debug, Clone)]
 pub struct NetworkInfo {
@@ -144,48 +128,41 @@ impl NetworkInfo {
     }
 }
 
-// ============== Application State ==============
-
 pub struct Window {
     core: Core,
     popup: Option<Id>,
     config: NetMonitorConfig,
-    
-    // Network state
     network_info: NetworkInfo,
     last_network_refresh: Instant,
-    
-    // IP state
     public_display: String,
     local_display: String,
     last_ip_refresh: Instant,
     refresh_in_progress: bool,
+    vpn_active: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    // Popup
     TogglePopup,
     PopupClosed(Id),
-    
-    // Config
-    CycleDisplayMode,
-    CycleIpDisplayMode,
-    ToggleNetworkColor,
-    ToggleVpnColor,
-    TogglePublicIpColor,
-    ToggleLocalIpColor,
+    SelectLayout(LayoutPreset),
+    SelectIpOrder(IpOrder),
+    ToggleShowNetwork,
+    ToggleShowVpn,
+    ToggleShowPublicIp,
+    ToggleShowLocalIp,
+    ToggleNetworkAccent,
+    ToggleVpnAccent,
+    TogglePublicIpAccent,
+    ToggleLocalIpAccent,
+    ToggleAdvancedSection,
     UpdateConfig(NetMonitorConfig),
-    
-    // Data updates
     RefreshNetwork,
     RefreshIp,
     UpdateNetworkInfo(NetworkInfo),
     UpdatePublicIp(String),
     UpdateLocalIp(String),
 }
-
-// ============== COSMIC Application Implementation ==============
 
 impl cosmic::Application for Window {
     type Executor = cosmic::executor::Default;
@@ -210,6 +187,8 @@ impl cosmic::Application for Window {
             })
             .unwrap_or_default();
 
+        let vpn_active = is_vpn_active();
+
         let window = Window {
             core,
             popup: None,
@@ -225,9 +204,9 @@ impl cosmic::Application for Window {
             local_display: "Loading...".to_string(),
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
             refresh_in_progress: false,
+            vpn_active,
         };
 
-        // Initial data fetch
         let initial_tasks = cosmic::Task::batch(vec![
             cosmic::Task::perform(fetch_network_info(), |info| {
                 cosmic::Action::App(Message::UpdateNetworkInfo(info))
@@ -246,159 +225,198 @@ impl cosmic::Application for Window {
     fn on_close_requested(&self, id: Id) -> Option<Message> {
         Some(Message::PopupClosed(id))
     }
-
-    // ============== Main View (Panel) ==============
+fn view(&self) -> Element<'_, Message> {
+    let mut network_elements: Vec<Element<'_, Message>> = Vec::new();
+    let mut ip_elements: Vec<Element<'_, Message>> = Vec::new();
     
-    fn view(&self) -> Element<'_, Message> {
-        let network_widget = self.build_network_widget();
-        let ip_widget = self.build_ip_widget();
-        
-        let separator = widget::text("  |  ").class(cosmic::theme::Text::Default);
-        
-        let content: Element<_> = match self.config.display_mode {
-            DisplayMode::NetworkIp => {
-                widget::row![network_widget, separator, ip_widget].into()
-            },
-            DisplayMode::IpNetwork => {
-                widget::row![ip_widget, separator, network_widget].into()
-            },
-            DisplayMode::NetworkOnly => network_widget,
-            DisplayMode::IpOnly => ip_widget,
-        };
-        
-        widget::autosize::autosize(
-            widget::mouse_area(content).on_press(Message::TogglePopup),
-            widget::Id::unique()
-        ).into()
+    // Build network widget
+    if self.config.show_network || self.config.show_vpn {
+        if let Some(el) = self.build_network_widget() {
+            network_elements.push(el);
+        }
     }
-
-    // ============== Popup View ==============
     
+    // Build IP widget
+    if self.config.show_public_ip || self.config.show_local_ip {
+        if let Some(el) = self.build_ip_widget() {
+            ip_elements.push(el);
+        }
+    }
+    
+    // FALLBACK: If nothing would be visible, show placeholder
+    let nothing_visible = network_elements.is_empty() && ip_elements.is_empty();
+    
+    let content: Element<'_, Message> = if nothing_visible {
+        // Show ellipsis or network icon as placeholder
+        widget::text("⋯").into()
+    } else {
+        match self.config.layout {
+            LayoutPreset::NetworkThenIp => {
+                let mut elements = Vec::new();
+                if !network_elements.is_empty() {
+                    elements.push(network_elements.remove(0));
+                }
+                if !ip_elements.is_empty() {
+                    elements.push(ip_elements.remove(0));
+                }
+                if elements.len() == 2 {
+                    widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
+                } else if elements.len() == 1 {
+                    elements.remove(0)
+                } else {
+                    widget::text("").into()
+                }
+            }
+            LayoutPreset::IpThenNetwork => {
+                let mut elements = Vec::new();
+                if !ip_elements.is_empty() {
+                    elements.push(ip_elements.remove(0));
+                }
+                if !network_elements.is_empty() {
+                    elements.push(network_elements.remove(0));
+                }
+                if elements.len() == 2 {
+                    widget::row![elements.remove(0), widget::text("  |  "), elements.remove(0)].into()
+                } else if elements.len() == 1 {
+                    elements.remove(0)
+                } else {
+                    widget::text("").into()
+                }
+            }
+        }
+    };
+    
+    widget::autosize::autosize(
+        widget::mouse_area(content).on_press(Message::TogglePopup),
+        widget::Id::unique()
+    ).into()
+}
+
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
-        let main_display_text = match self.config.display_mode {
-            DisplayMode::NetworkIp => "Network | IP",
-            DisplayMode::IpNetwork => "IP | Network",
-            DisplayMode::NetworkOnly => "Network Only",
-            DisplayMode::IpOnly => "IP Only",
-        };
-
-        let display_row = widget::settings::item(
-            "Main Display:",
-            widget::button::standard(main_display_text)
-                .on_press(Message::CycleDisplayMode),
-        );
-
-        let ip_display_text = match self.config.ip_display_mode {
-            IpDisplayMode::PublicLocal => "Public | Local",
-            IpDisplayMode::LocalPublic => "Local | Public",
-            IpDisplayMode::PublicOnly => "Public Only",
-            IpDisplayMode::LocalOnly => "Local Only",
-        };
-
-        let ip_display_row = widget::settings::item(
-            "IP Display:",
-            widget::button::standard(ip_display_text)
-                .on_press(Message::CycleIpDisplayMode),
-        );
-
-        // Color settings
-        let network_color_text = if self.config.network_accent {
-            "Networks: Accent"
-        } else {
-            "Networks: Default"
-        };
-        let network_color_button = widget::button::custom(
-            widget::text(network_color_text).class(
-                if self.config.network_accent { cosmic::theme::Text::Accent } else { cosmic::theme::Text::Default }
-            )
-        ).on_press(Message::ToggleNetworkColor);
-
-        let vpn_color_text = if self.config.vpn_accent {
-            "VPN: Accent"
-        } else {
-            "VPN: Default"
-        };
-        let vpn_color_button = widget::button::custom(
-            widget::text(vpn_color_text).class(
-                if self.config.vpn_accent { cosmic::theme::Text::Accent } else { cosmic::theme::Text::Default }
-            )
-        ).on_press(Message::ToggleVpnColor);
-
-        let public_color_text = if self.config.public_ip_accent {
-            "Public IP: Accent"
-        } else {
-            "Public IP: Default"
-        };
-        let public_color_button = widget::button::custom(
-            widget::text(public_color_text).class(
-                if self.config.public_ip_accent { cosmic::theme::Text::Accent } else { cosmic::theme::Text::Default }
-            )
-        ).on_press(Message::TogglePublicIpColor);
-
-        let local_color_text = if self.config.local_ip_accent {
-            "Local IP: Accent"
-        } else {
-            "Local IP: Default"
-        };
-        let local_color_button = widget::button::custom(
-            widget::text(local_color_text).class(
-                if self.config.local_ip_accent { cosmic::theme::Text::Accent } else { cosmic::theme::Text::Default }
-            )
-        ).on_press(Message::ToggleLocalIpColor);
-
-        // Status section
-        let wifi_str = if self.network_info.wifi_networks.is_empty() {
-            "None".to_string()
-        } else {
-            self.network_info.wifi_networks.join(", ")
-        };
+        let spacing = cosmic::theme::spacing();
         
-        let eth_str = if self.network_info.ethernet_interfaces.is_empty() {
-            "None".to_string()
-        } else {
-            self.network_info.ethernet_interfaces.join(", ")
-        };
-        
-        let vpn_str = if self.network_info.vpn_tunnels.is_empty() {
-            "None".to_string()
-        } else {
-            self.network_info.vpn_tunnels.join(", ")
-        };
-
-        let status_text = format!(
-            "WiFi: {}\nEthernet: {}\nVPN: {}\nDefault: {:?}\n\nPublic IP: {}\nLocal IP: {}",
-            wifi_str,
-            eth_str,
-            vpn_str,
-            self.network_info.default_interface.as_deref().unwrap_or("None"),
-            self.public_display,
-            self.local_display
-        );
-
-        let content = widget::column![
-            widget::text("Network Monitor Settings").size(16).font(cosmic::font::bold()),
-            widget::divider::horizontal::default(),
-            display_row,
-            ip_display_row,
-            widget::divider::horizontal::default(),
-            widget::text("Colors:").size(12),
-            widget::row![network_color_button, vpn_color_button].spacing(18),
-            widget::row![public_color_button, local_color_button].spacing(18),
-            widget::divider::horizontal::default(),
-            widget::text("Current Status:").size(12).font(cosmic::font::bold()),
-            widget::text(status_text).size(11),
+        // Header (no close button)
+        let header = widget::row![
+            widget::text::heading("Network Info"),
+            widget::Space::new().width(Length::Fill),
         ]
-        .spacing(12)
-        .padding(20);
-
+        .align_y(Alignment::Center);
+        
+        // Toggles Section (no title)
+        let toggles_section = settings::section()
+            .add(settings::item::builder("Network connection name")
+                .toggler(self.config.show_network, |_| Message::ToggleShowNetwork))
+            .add(settings::item::builder("VPN tunnel name")
+                .toggler(self.config.show_vpn, |_| Message::ToggleShowVpn))
+            .add(settings::item::builder("Public IP address")
+                .toggler(self.config.show_public_ip, |_| Message::ToggleShowPublicIp))
+            .add(settings::item::builder("Local IP address")
+                .toggler(self.config.show_local_ip, |_| Message::ToggleShowLocalIp));
+        
+        // Advanced Settings (Collapsible)
+        static LAYOUT_NAMES: &[&str] = &[
+            "Network | IP",
+            "IP | Network",
+        ];
+        
+        static LAYOUT_PRESETS: &[LayoutPreset] = &[
+            LayoutPreset::NetworkThenIp,
+            LayoutPreset::IpThenNetwork,
+        ];
+        
+        static IP_ORDER_NAMES: &[&str] = &[
+            "Local IP | Public IP",
+            "Public IP | Local IP",
+        ];
+        
+        static IP_ORDERS: &[IpOrder] = &[
+            IpOrder::LocalThenPublic,
+            IpOrder::PublicThenLocal,
+        ];
+        
+        let current_layout_idx = LAYOUT_PRESETS
+            .iter()
+            .position(|preset| *preset == self.config.layout)
+            .unwrap_or(0);
+            
+        let current_ip_order_idx = IP_ORDERS
+            .iter()
+            .position(|order| *order == self.config.ip_order)
+            .unwrap_or(0);
+        
+        let advanced_content = widget::Column::new()
+            .push(
+                settings::section()
+                    .title("Layout")
+                    .add(widget::dropdown(
+                        LAYOUT_NAMES,
+                        Some(current_layout_idx),
+                        |idx| Message::SelectLayout(LAYOUT_PRESETS[idx])
+                    ))
+            )
+            .push(
+                settings::section()
+                    .title("IP Order")
+                    .add(widget::dropdown(
+                        IP_ORDER_NAMES,
+                        Some(current_ip_order_idx),
+                        |idx| Message::SelectIpOrder(IP_ORDERS[idx])
+                    ))
+            )
+            .push(
+                settings::section()
+                    .title("Accent Colors")
+                    .add(settings::item::builder("Network")
+                        .toggler(self.config.network_accent, |_| Message::ToggleNetworkAccent))
+                    .add(settings::item::builder("VPN")
+                        .toggler(self.config.vpn_accent, |_| Message::ToggleVpnAccent))
+                    .add(settings::item::builder("Public IP")
+                        .toggler(self.config.public_ip_accent, |_| Message::TogglePublicIpAccent))
+                    .add(settings::item::builder("Local IP")
+                        .toggler(self.config.local_ip_accent, |_| Message::ToggleLocalIpAccent))
+            )
+            .spacing(spacing.space_s);
+        
+        let advanced_section = widget::container(
+            widget::Column::new()
+                .push(
+                    widget::button::custom(
+                        widget::row![
+                            widget::text("Advanced Settings"),
+                            widget::Space::new().width(Length::Fill),
+                            widget::icon::from_name(if self.config.advanced_expanded {
+                                "pan-down-symbolic"
+                            } else {
+                                "pan-end-symbolic"
+                            })
+                        ]
+                        .align_y(Alignment::Center)
+                    )
+                    .on_press(Message::ToggleAdvancedSection)
+                    .width(Length::Fill)
+                )
+                .push_maybe(if self.config.advanced_expanded {
+                    Some(advanced_content)
+                } else {
+                    None
+                })
+                .spacing(spacing.space_s)
+        )
+        .padding([spacing.space_s, 0]);
+        
+        // Main content
+        let content = widget::Column::new()
+            .push(header)
+            .push(toggles_section)
+            .push(advanced_section)
+            .spacing(spacing.space_m)
+            .padding(spacing.space_m);
+        
         self.core.applet.popup_container(content).into()
     }
 
-    // ============== Subscriptions ==============
-    
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
-            // Network refresh every 5 seconds
             Subscription::run(|| {
                 cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
                     let mut interval = time::interval(NETWORK_REFRESH_INTERVAL);
@@ -408,7 +426,16 @@ impl cosmic::Application for Window {
                     }
                 })
             }),
-            // Public IP refresh every 30 seconds
+            Subscription::run(|| {
+                cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
+                    let mut interval = time::interval(Duration::from_secs(5));
+                    loop {
+                        interval.tick().await;
+                        let ip = fetch_local_ip().await;
+                        let _ = channel.send(Message::UpdateLocalIp(ip)).await;
+                    }
+                })
+            }),
             Subscription::run(|| {
                 cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
                     let mut interval = time::interval(PUBLIC_IP_REFRESH_INTERVAL);
@@ -418,15 +445,12 @@ impl cosmic::Application for Window {
                     }
                 })
             }),
-            // Config watcher
             self.core()
                 .watch_config::<NetMonitorConfig>(Self::APP_ID)
                 .map(|update| Message::UpdateConfig(update.config)),
         ])
     }
 
-    // ============== Update Logic ==============
-    
     fn update(&mut self, message: Message) -> cosmic::Task<cosmic::Action<Message>> {
         match message {
             Message::TogglePopup => {
@@ -443,10 +467,10 @@ impl cosmic::Application for Window {
                         None,
                     );
                     popup_settings.positioner.size_limits = Limits::NONE
-                        .max_width(450.0)
-                        .min_width(350.0)
-                        .min_height(250.0)
-                        .max_height(500.0);
+                        .max_width(400.0)
+                        .min_width(360.0)
+                        .min_height(200.0)
+                        .max_height(600.0);
                     get_popup(popup_settings)
                 };
             }
@@ -455,38 +479,48 @@ impl cosmic::Application for Window {
                     self.popup = None;
                 }
             }
-            Message::CycleDisplayMode => {
-                self.config.display_mode = match self.config.display_mode {
-                    DisplayMode::NetworkIp => DisplayMode::IpNetwork,
-                    DisplayMode::IpNetwork => DisplayMode::NetworkOnly,
-                    DisplayMode::NetworkOnly => DisplayMode::IpOnly,
-                    DisplayMode::IpOnly => DisplayMode::NetworkIp,
-                };
+            Message::SelectLayout(layout) => {
+                self.config.layout = layout;
                 self.save_config();
             }
-            Message::CycleIpDisplayMode => {
-                self.config.ip_display_mode = match self.config.ip_display_mode {
-                    IpDisplayMode::PublicLocal => IpDisplayMode::LocalPublic,
-                    IpDisplayMode::LocalPublic => IpDisplayMode::PublicOnly,
-                    IpDisplayMode::PublicOnly => IpDisplayMode::LocalOnly,
-                    IpDisplayMode::LocalOnly => IpDisplayMode::PublicLocal,
-                };
+            Message::SelectIpOrder(order) => {
+                self.config.ip_order = order;
                 self.save_config();
             }
-            Message::ToggleNetworkColor => {
+            Message::ToggleShowNetwork => {
+                self.config.show_network = !self.config.show_network;
+                self.save_config();
+            }
+            Message::ToggleShowVpn => {
+                self.config.show_vpn = !self.config.show_vpn;
+                self.save_config();
+            }
+            Message::ToggleShowPublicIp => {
+                self.config.show_public_ip = !self.config.show_public_ip;
+                self.save_config();
+            }
+            Message::ToggleShowLocalIp => {
+                self.config.show_local_ip = !self.config.show_local_ip;
+                self.save_config();
+            }
+            Message::ToggleNetworkAccent => {
                 self.config.network_accent = !self.config.network_accent;
                 self.save_config();
             }
-            Message::ToggleVpnColor => {
+            Message::ToggleVpnAccent => {
                 self.config.vpn_accent = !self.config.vpn_accent;
                 self.save_config();
             }
-            Message::TogglePublicIpColor => {
+            Message::TogglePublicIpAccent => {
                 self.config.public_ip_accent = !self.config.public_ip_accent;
                 self.save_config();
             }
-            Message::ToggleLocalIpColor => {
+            Message::ToggleLocalIpAccent => {
                 self.config.local_ip_accent = !self.config.local_ip_accent;
+                self.save_config();
+            }
+            Message::ToggleAdvancedSection => {
+                self.config.advanced_expanded = !self.config.advanced_expanded;
                 self.save_config();
             }
             Message::RefreshNetwork => {
@@ -501,25 +535,46 @@ impl cosmic::Application for Window {
                 if self.last_ip_refresh.elapsed() >= PUBLIC_IP_REFRESH_INTERVAL && !self.refresh_in_progress {
                     self.last_ip_refresh = Instant::now();
                     self.refresh_in_progress = true;
-                    return cosmic::Task::batch(vec![
-                        cosmic::Task::perform(fetch_public_ip(), |ip| {
-                            cosmic::Action::App(Message::UpdatePublicIp(ip))
-                        }),
-                        cosmic::Task::perform(fetch_local_ip(), |ip| {
-                            cosmic::Action::App(Message::UpdateLocalIp(ip))
-                        }),
-                    ]);
+                    return cosmic::Task::perform(fetch_public_ip(), |ip| {
+                        cosmic::Action::App(Message::UpdatePublicIp(ip))
+                    });
                 }
             }
             Message::UpdateNetworkInfo(info) => {
+                let had_vpn = !self.network_info.vpn_tunnels.is_empty();
                 self.network_info = info;
+                let has_vpn_now = !self.network_info.vpn_tunnels.is_empty();
+                
+                if had_vpn != has_vpn_now && !self.refresh_in_progress {
+                    self.refresh_in_progress = true;
+                    self.last_ip_refresh = Instant::now();
+                    return cosmic::Task::perform(fetch_public_ip(), |ip| {
+                        cosmic::Action::App(Message::UpdatePublicIp(ip))
+                    });
+                }
             }
             Message::UpdatePublicIp(ip) => {
                 self.public_display = ip;
                 self.refresh_in_progress = false;
             }
             Message::UpdateLocalIp(ip) => {
-                self.local_display = ip;
+                let old_ip = self.local_display.clone();
+                self.local_display = ip.clone();
+                
+                let vpn_now_active = is_vpn_active();
+                let vpn_state_changed = vpn_now_active != self.vpn_active;
+                self.vpn_active = vpn_now_active;
+                
+                let should_refresh = (old_ip != ip && old_ip != "Loading...") 
+                    || vpn_state_changed;
+                
+                if should_refresh && !self.refresh_in_progress {
+                    self.refresh_in_progress = true;
+                    self.last_ip_refresh = Instant::now();
+                    return cosmic::Task::perform(fetch_public_ip(), |new_ip| {
+                        cosmic::Action::App(Message::UpdatePublicIp(new_ip))
+                    });
+                }
             }
             Message::UpdateConfig(config) => {
                 self.config = config;
@@ -533,8 +588,6 @@ impl cosmic::Application for Window {
     }
 }
 
-// ============== Helper Methods ==============
-
 impl Window {
     fn save_config(&self) {
         if let Ok(context) = cosmic_config::Config::new(APP_ID, NetMonitorConfig::VERSION) {
@@ -542,59 +595,134 @@ impl Window {
         }
     }
     
-    fn build_network_widget(&self) -> Element<'_, Message> {
-        let network_text_str = self.network_info.format_networks();
-        let vpn_text_str = self.network_info.format_vpn();
+    fn build_network_widget(&self) -> Option<Element<'_, Message>> {
+        if !self.config.show_network && !self.config.show_vpn {
+            return None;
+        }
         
-        let network_class = if self.config.network_accent {
-            cosmic::theme::Text::Accent
+        let mut parts: Vec<Element<'_, Message>> = Vec::new();
+        
+        if self.config.show_network {
+            let network_text = self.network_info.format_networks();
+            let class = if self.config.network_accent {
+                cosmic::theme::Text::Accent
+            } else {
+                cosmic::theme::Text::Default
+            };
+            parts.push(widget::text(network_text).class(class).into());
+        }
+        
+        if self.config.show_vpn {
+            let vpn_text = self.network_info.format_vpn();
+            let class = if self.config.vpn_accent {
+                cosmic::theme::Text::Accent
+            } else {
+                cosmic::theme::Text::Default
+            };
+            parts.push(widget::text(vpn_text).class(class).into());
+        }
+        
+        if parts.is_empty() {
+            None
         } else {
-            cosmic::theme::Text::Default
-        };
-        
-        let vpn_class = if self.config.vpn_accent {
-            cosmic::theme::Text::Accent
-        } else {
-            cosmic::theme::Text::Default
-        };
-        
-        widget::row![
-            widget::text(network_text_str).class(network_class),
-            widget::text("  "),
-            widget::text(vpn_text_str).class(vpn_class),
-        ].into()
+            Some(widget::Row::with_children(parts).spacing(8).into())
+        }
     }
     
-    fn build_ip_widget(&self) -> Element<'_, Message> {
-        let public = self.public_display.clone();
-        let local = self.local_display.clone();
+    fn build_ip_widget(&self) -> Option<Element<'_, Message>> {
+        if !self.config.show_public_ip && !self.config.show_local_ip {
+            return None;
+        }
         
-        let public_class = if self.config.public_ip_accent {
-            cosmic::theme::Text::Accent
+        let mut parts: Vec<Element<'_, Message>> = Vec::new();
+        
+        // Build elements based on config order
+        let show_local_first = self.config.ip_order == IpOrder::LocalThenPublic;
+        
+        if show_local_first && self.config.show_local_ip {
+            let class = if self.config.local_ip_accent {
+                cosmic::theme::Text::Accent
+            } else {
+                cosmic::theme::Text::Default
+            };
+            parts.push(widget::text(&self.local_display).class(class).into());
+        }
+        
+        if self.config.show_public_ip {
+            let class = if self.config.public_ip_accent {
+                cosmic::theme::Text::Accent
+            } else {
+                cosmic::theme::Text::Default
+            };
+            parts.push(widget::text(&self.public_display).class(class).into());
+        }
+        
+        if !show_local_first && self.config.show_local_ip {
+            let class = if self.config.local_ip_accent {
+                cosmic::theme::Text::Accent
+            } else {
+                cosmic::theme::Text::Default
+            };
+            parts.push(widget::text(&self.local_display).class(class).into());
+        }
+        
+        if parts.is_empty() {
+            None
+        } else if parts.len() == 2 {
+            Some(widget::row![
+                parts.remove(0),
+                widget::text(" | "),
+                parts.remove(0)
+            ].into())
         } else {
-            cosmic::theme::Text::Default
-        };
-        
-        let local_class = if self.config.local_ip_accent {
-            cosmic::theme::Text::Accent
-        } else {
-            cosmic::theme::Text::Default
-        };
-        
-        let public_text = widget::text(public).class(public_class);
-        let separator = widget::text(" | ").class(cosmic::theme::Text::Default);
-        let local_text = widget::text(local).class(local_class);
-        
-        match self.config.ip_display_mode {
-            IpDisplayMode::PublicLocal => widget::row![public_text, separator, local_text].into(),
-            IpDisplayMode::LocalPublic => widget::row![local_text, separator, public_text].into(),
-            IpDisplayMode::PublicOnly => public_text.into(),
-            IpDisplayMode::LocalOnly => local_text.into(),
+            Some(parts.remove(0))
         }
     }
 }
 
-// ============== Async Data Fetching ==============
+fn is_vpn_active() -> bool {
+    let output = std::process::Command::new("ip")
+        .args(["link", "show"])
+        .output();
+    
+    let output = match output {
+        Ok(o) => o,
+        Err(_) => return false,
+    };
+    
+    if !output.status.success() {
+        return false;
+    }
+    
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    
+    for line in stdout.lines() {
+        let Some(first_colon) = line.find(": ") else { continue };
+        let after_index = &line[first_colon + 2..];
+        let Some(second_colon) = after_index.find(':') else { continue };
+        let ifname = &after_index[..second_colon];
+        
+        let is_virtual = ifname.starts_with("docker")
+            || ifname.starts_with("veth")
+            || ifname.starts_with("br-")
+            || ifname.starts_with("virbr")
+            || ifname.starts_with("vnet");
+        
+        if is_virtual {
+            continue;
+        }
+        
+        let is_vpn = ifname.starts_with("wg")
+            || ifname.starts_with("tun")
+            || ifname.starts_with("tap");
+        
+        if is_vpn && line.contains("UP") {
+            return true;
+        }
+    }
+    
+    false
+}
 
 async fn fetch_network_info() -> NetworkInfo {
     let mut info = NetworkInfo {
@@ -650,8 +778,6 @@ async fn fetch_local_ip() -> String {
         Err(_) => "No Network".to_string(),
     }
 }
-
-// ============== Network Helpers ==============
 
 async fn get_default_interface() -> Result<String, Error> {
     let output = tokio::process::Command::new("ip")
@@ -823,8 +949,6 @@ async fn get_vpn_tunnels() -> Result<Vec<String>, Error> {
     
     Ok(tunnels)
 }
-
-// ============== IP Helpers ==============
 
 async fn fetch_desec_ip() -> Result<String, &'static str> {
     let client = reqwest::Client::builder()

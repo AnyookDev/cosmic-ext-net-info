@@ -1,11 +1,11 @@
 [Desktop Entry]
-Name=Network Monitor
+Name=Network Info
 Comment=Display network, VPN, and IP address information
 Type=Application
-Exec=cosmic-net-monitor
+Exec=cosmic-net-info
 Terminal=false
 Categories=System;
-Icon=com.example.CosmicNetMonitor
+Icon=com.example.CosmicNetInfo
 StartupNotify=true
 NoDisplay=true
 X-CosmicApplet=true

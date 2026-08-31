@@ -1,5 +1,5 @@
-name := 'cosmic-net-monitor'
-export APPID := 'com.example.CosmicNetMonitor'
+name := 'cosmic-net-info'
+export APPID := 'com.example.CosmicNetInfo'
 
 # Local user installation paths (no sudo needed)
 home := env_var('HOME')

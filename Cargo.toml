@@ -1,12 +1,12 @@
 [package]
-name = "cosmic-net-monitor-applet"
+name = "cosmic-net-info-applet"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0"
 rust-version = "1.71"
 
 [[bin]]
-name = "cosmic-net-monitor"
+name = "cosmic-net-info"
 path = "src/main.rs"
 
 [dependencies]
