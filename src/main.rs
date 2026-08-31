@@ -60,8 +60,8 @@ impl Default for NetMonitorConfig {
         Self {
             layout: LayoutPreset::default(),
             ip_order: IpOrder::default(),
-            show_network: true,
-            show_vpn: true,
+            show_network: false,
+            show_vpn: false,
             show_public_ip: true,
             show_local_ip: false,
             network_accent: true,      // Accent
@@ -980,7 +980,6 @@ async fn fetch_desec_ip() -> Result<String, &'static str> {
         Err("Invalid IP")
     }
 }
-
 async fn fetch_mullvad_ip() -> Result<String, &'static str> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -992,6 +991,11 @@ async fn fetch_mullvad_ip() -> Result<String, &'static str> {
         .send()
         .await
         .map_err(|_| "Request failed")?;
+    
+    // Add this for logging purposes:
+    if response.status() == 429 {
+        return Err("Rate limited");
+    }
     
     if !response.status().is_success() {
         return Err("HTTP error");
