@@ -104,7 +104,7 @@ impl NetworkInfo {
         
         let wifi_part = self.wifi_networks.iter().map(|wifi| {
             if show_braces && Some(wifi.as_str()) == self.default_interface.as_deref() {
-                format!("{{{}}}", wifi)
+                format!("{}*", wifi)
             } else {
                 wifi.clone()
             }
@@ -112,7 +112,7 @@ impl NetworkInfo {
         
         let eth_part = self.ethernet_interfaces.iter().map(|eth| {
             if show_braces && Some(eth.as_str()) == self.default_interface.as_deref() {
-                format!("{{{}}}", eth)
+                format!("{}*", eth)
             } else {
                 eth.clone()
             }
