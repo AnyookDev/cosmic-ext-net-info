@@ -72,6 +72,15 @@ impl Default for NetMonitorConfig {
     }
 }
 
+// ADDED: Config validation
+impl NetMonitorConfig {
+    fn validate(&self) {
+        if !self.show_network && !self.show_vpn && !self.show_public_ip && !self.show_local_ip {
+            eprintln!("Warning: All visibility toggles disabled");
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NetworkInfo {
     pub wifi_networks: Vec<String>,
@@ -179,12 +188,15 @@ impl cosmic::Application for Window {
     }
 
     fn init(core: Core, _flags: ()) -> (Self, cosmic::Task<cosmic::Action<Message>>) {
-        let config = cosmic_config::Config::new(Self::APP_ID, NetMonitorConfig::VERSION)
+        let mut config = cosmic_config::Config::new(Self::APP_ID, NetMonitorConfig::VERSION)
             .map(|context| match NetMonitorConfig::get_entry(&context) {
                 Ok(config) => config,
                 Err((_errors, config)) => config,
             })
             .unwrap_or_default();
+
+        // ADDED: Validate config on startup
+        config.validate();
 
         let vpn_active = is_vpn_active();
 
