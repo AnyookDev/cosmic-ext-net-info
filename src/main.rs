@@ -13,6 +13,7 @@ use tokio::time;
 const APP_ID: &str = "com.example.CosmicNetInfo";
 const NETWORK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const PUBLIC_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const CMD_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -72,13 +73,11 @@ impl Default for NetMonitorConfig {
     }
 }
 
-// ADDED: Config validation
-impl NetMonitorConfig {
-    fn validate(&self) {
-        if !self.show_network && !self.show_vpn && !self.show_public_ip && !self.show_local_ip {
-            eprintln!("Warning: All visibility toggles disabled");
-        }
-    }
+// Security: Input validation for system interface names only (not WiFi SSIDs)
+fn validate_interface_name(name: &str) -> bool {
+    !name.is_empty() 
+        && name.len() < 64 
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
 #[derive(Debug, Clone)]
@@ -100,10 +99,10 @@ impl NetworkInfo {
         }
         
         let total_connections = self.wifi_networks.len() + self.ethernet_interfaces.len();
-        let show_braces = total_connections > 1;
+        let show_indicator = total_connections > 1;
         
         let wifi_part = self.wifi_networks.iter().map(|wifi| {
-            if show_braces && Some(wifi.as_str()) == self.default_interface.as_deref() {
+            if show_indicator && Some(wifi.as_str()) == self.default_interface.as_deref() {
                 format!("{}*", wifi)
             } else {
                 wifi.clone()
@@ -111,7 +110,7 @@ impl NetworkInfo {
         }).collect::<Vec<_>>().join(" ");
         
         let eth_part = self.ethernet_interfaces.iter().map(|eth| {
-            if show_braces && Some(eth.as_str()) == self.default_interface.as_deref() {
+            if show_indicator && Some(eth.as_str()) == self.default_interface.as_deref() {
                 format!("{}*", eth)
             } else {
                 eth.clone()
@@ -170,6 +169,8 @@ pub enum Message {
     UpdateNetworkInfo(NetworkInfo),
     UpdatePublicIp(String),
     UpdateLocalIp(String),
+    UpdateVpnActive(bool),
+    ProcessVpnAndIp { old_ip: String, new_ip: String, vpn_active: bool },
 }
 
 impl cosmic::Application for Window {
@@ -188,17 +189,12 @@ impl cosmic::Application for Window {
     }
 
     fn init(core: Core, _flags: ()) -> (Self, cosmic::Task<cosmic::Action<Message>>) {
-        let mut config = cosmic_config::Config::new(Self::APP_ID, NetMonitorConfig::VERSION)
+        let config = cosmic_config::Config::new(Self::APP_ID, NetMonitorConfig::VERSION)
             .map(|context| match NetMonitorConfig::get_entry(&context) {
                 Ok(config) => config,
                 Err((_errors, config)) => config,
             })
             .unwrap_or_default();
-
-        // ADDED: Validate config on startup
-        config.validate();
-
-        let vpn_active = is_vpn_active();
 
         let window = Window {
             core,
@@ -215,7 +211,7 @@ impl cosmic::Application for Window {
             local_display: "Loading...".to_string(),
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
             refresh_in_progress: false,
-            vpn_active,
+            vpn_active: false,
             advanced_expanded: false,
         };
 
@@ -228,6 +224,9 @@ impl cosmic::Application for Window {
             }),
             cosmic::Task::perform(fetch_local_ip(), |ip| {
                 cosmic::Action::App(Message::UpdateLocalIp(ip))
+            }),
+            cosmic::Task::perform(is_vpn_active(), |active| {
+                cosmic::Action::App(Message::UpdateVpnActive(active))
             }),
         ]);
 
@@ -566,12 +565,44 @@ impl cosmic::Application for Window {
                 let old_ip = self.local_display.clone();
                 self.local_display = ip.clone();
                 
-                let vpn_now_active = is_vpn_active();
-                let vpn_state_changed = vpn_now_active != self.vpn_active;
-                self.vpn_active = vpn_now_active;
+                return cosmic::Task::perform(
+                    async move {
+                        let vpn_active = is_vpn_active().await;
+                        (old_ip, ip, vpn_active)
+                    },
+                    |(old_ip, new_ip, vpn_active)| {
+                        cosmic::Action::App(Message::ProcessVpnAndIp {
+                            old_ip,
+                            new_ip,
+                            vpn_active,
+                        })
+                    }
+                );
+            }
+            Message::ProcessVpnAndIp { old_ip, new_ip: _, vpn_active } => {
+                let vpn_state_changed = vpn_active != self.vpn_active;
+                self.vpn_active = vpn_active;
                 
-                let should_refresh = (old_ip != ip && old_ip != "Loading...") 
+                let should_refresh = (old_ip != self.local_display && old_ip != "Loading...") 
                     || vpn_state_changed;
+                
+                if vpn_state_changed {
+                    let mut tasks = vec![
+                        cosmic::Task::perform(fetch_network_info(), |info| {
+                            cosmic::Action::App(Message::UpdateNetworkInfo(info))
+                        })
+                    ];
+                    
+                    if should_refresh && !self.refresh_in_progress {
+                        self.refresh_in_progress = true;
+                        self.last_ip_refresh = Instant::now();
+                        tasks.push(cosmic::Task::perform(fetch_public_ip(), |new_ip| {
+                            cosmic::Action::App(Message::UpdatePublicIp(new_ip))
+                        }));
+                    }
+                    
+                    return cosmic::Task::batch(tasks);
+                }
                 
                 if should_refresh && !self.refresh_in_progress {
                     self.refresh_in_progress = true;
@@ -580,6 +611,9 @@ impl cosmic::Application for Window {
                         cosmic::Action::App(Message::UpdatePublicIp(new_ip))
                     });
                 }
+            }
+            Message::UpdateVpnActive(active) => {
+                self.vpn_active = active;
             }
             Message::UpdateConfig(config) => {
                 self.config = config;
@@ -690,13 +724,18 @@ impl Window {
     }
 }
 
-fn is_vpn_active() -> bool {
-    let output = std::process::Command::new("ip")
-        .args(["link", "show"])
-        .output();
+async fn is_vpn_active() -> bool {
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("ip")
+            .args(["link", "show"])
+            .kill_on_drop(true)
+            .output()
+    ).await;
     
-    let output = match output {
-        Ok(o) => o,
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(_)) => return false,
         Err(_) => return false,
     };
     
@@ -734,6 +773,7 @@ fn is_vpn_active() -> bool {
     false
 }
 
+// FIXED: WiFi names (SSIDs) are NOT validated - they can contain any characters
 async fn fetch_network_info() -> NetworkInfo {
     let mut info = NetworkInfo {
         wifi_networks: Vec::new(),
@@ -743,13 +783,16 @@ async fn fetch_network_info() -> NetworkInfo {
     };
 
     if let Ok(default_dev) = get_default_interface().await {
-        if let Ok(default_conn) = get_connection_name_for_device(&default_dev).await {
-            info.default_interface = Some(default_conn);
-        } else {
-            info.default_interface = Some(default_dev);
+        if validate_interface_name(&default_dev) {
+            if let Ok(default_conn) = get_connection_name_for_device(&default_dev).await {
+                info.default_interface = Some(default_conn);
+            } else {
+                info.default_interface = Some(default_dev);
+            }
         }
     }
 
+    // FIXED: Don't validate WiFi names (SSIDs) - they can have spaces, unicode, special chars
     if let Ok(wifi) = get_wifi_connection().await {
         if !wifi.is_empty() {
             info.wifi_networks.push(wifi);
@@ -757,11 +800,15 @@ async fn fetch_network_info() -> NetworkInfo {
     }
 
     if let Ok(eths) = get_ethernet_interfaces().await {
-        info.ethernet_interfaces = eths;
+        info.ethernet_interfaces = eths.into_iter()
+            .filter(|e| validate_interface_name(e))
+            .collect();
     }
 
     if let Ok(vpns) = get_vpn_tunnels().await {
-        info.vpn_tunnels = vpns;
+        info.vpn_tunnels = vpns.into_iter()
+            .filter(|v| validate_interface_name(v))
+            .collect();
     }
 
     info
@@ -770,15 +817,12 @@ async fn fetch_network_info() -> NetworkInfo {
 async fn fetch_public_ip() -> String {
     match fetch_desec_ip().await {
         Ok(ip) => return ip,
-        Err(e) => eprintln!("deSEC failed: {}, trying Mullvad", e),
+        Err(_) => {}
     }
     
     match fetch_mullvad_ip().await {
         Ok(ip) => ip,
-        Err(e) => {
-            eprintln!("Mullvad also failed: {}", e);
-            "Offline".to_string()
-        }
+        Err(_) => "Offline".to_string(),
     }
 }
 
@@ -790,10 +834,19 @@ async fn fetch_local_ip() -> String {
 }
 
 async fn get_default_interface() -> Result<String, Error> {
-    let output = tokio::process::Command::new("ip")
-        .args(["route", "show", "default"])
-        .output()
-        .await?;
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("ip")
+            .args(["route", "show", "default"])
+            .kill_on_drop(true)
+            .output()
+    ).await;
+    
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("Command timed out".into()),
+    };
     
     if !output.status.success() {
         return Err("ip route command failed".into());
@@ -805,7 +858,12 @@ async fn get_default_interface() -> Result<String, Error> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         for (i, part) in parts.iter().enumerate() {
             if *part == "dev" && i + 1 < parts.len() {
-                return Ok(parts[i + 1].to_string());
+                let iface = parts[i + 1].to_string();
+                if validate_interface_name(&iface) {
+                    return Ok(iface);
+                } else {
+                    return Err("Invalid interface name".into());
+                }
             }
         }
     }
@@ -814,10 +872,23 @@ async fn get_default_interface() -> Result<String, Error> {
 }
 
 async fn get_connection_name_for_device(device: &str) -> Result<String, Error> {
-    let output = tokio::process::Command::new("nmcli")
-        .args(["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
-        .output()
-        .await?;
+    if !validate_interface_name(device) {
+        return Err("Invalid device name".into());
+    }
+    
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("nmcli")
+            .args(["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
+            .kill_on_drop(true)
+            .output()
+    ).await;
+    
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("Command timed out".into()),
+    };
     
     if !output.status.success() {
         return Err("nmcli failed".into());
@@ -836,10 +907,19 @@ async fn get_connection_name_for_device(device: &str) -> Result<String, Error> {
 }
 
 async fn get_wifi_connection() -> Result<String, Error> {
-    let output = tokio::process::Command::new("nmcli")
-        .args(["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
-        .output()
-        .await?;
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("nmcli")
+            .args(["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
+            .kill_on_drop(true)
+            .output()
+    ).await;
+    
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("Command timed out".into()),
+    };
     
     if !output.status.success() {
         return Err("nmcli connection show failed".into());
@@ -855,8 +935,10 @@ async fn get_wifi_connection() -> Result<String, Error> {
             let device = parts[2];
             
             if conn_type == "802-11-wireless" || conn_type == "wifi" {
-                if let Ok(ssid) = get_wifi_ssid(device).await {
-                    return Ok(ssid);
+                if validate_interface_name(device) {
+                    if let Ok(ssid) = get_wifi_ssid(device).await {
+                        return Ok(ssid);
+                    }
                 }
                 return Ok(conn_name.to_string());
             }
@@ -867,10 +949,23 @@ async fn get_wifi_connection() -> Result<String, Error> {
 }
 
 async fn get_wifi_ssid(device: &str) -> Result<String, Error> {
-    let output = tokio::process::Command::new("nmcli")
-        .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi", "list", "ifname", device])
-        .output()
-        .await?;
+    if !validate_interface_name(device) {
+        return Err("Invalid device name".into());
+    }
+    
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("nmcli")
+            .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi", "list", "ifname", device])
+            .kill_on_drop(true)
+            .output()
+    ).await;
+    
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("Command timed out".into()),
+    };
     
     if !output.status.success() {
         return Err("nmcli wifi list failed".into());
@@ -891,10 +986,19 @@ async fn get_wifi_ssid(device: &str) -> Result<String, Error> {
 }
 
 async fn get_ethernet_interfaces() -> Result<Vec<String>, Error> {
-    let output = tokio::process::Command::new("nmcli")
-        .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
-        .output()
-        .await?;
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("nmcli")
+            .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
+            .kill_on_drop(true)
+            .output()
+    ).await;
+    
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("Command timed out".into()),
+    };
     
     if !output.status.success() {
         return Err("nmcli connection show failed".into());
@@ -919,10 +1023,19 @@ async fn get_ethernet_interfaces() -> Result<Vec<String>, Error> {
 }
 
 async fn get_vpn_tunnels() -> Result<Vec<String>, Error> {
-    let output = tokio::process::Command::new("ip")
-        .args(["link", "show"])
-        .output()
-        .await?;
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("ip")
+            .args(["link", "show"])
+            .kill_on_drop(true)
+            .output()
+    ).await;
+    
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("Command timed out".into()),
+    };
     
     if !output.status.success() {
         return Err("ip link show failed".into());
@@ -1021,10 +1134,19 @@ async fn fetch_mullvad_ip() -> Result<String, &'static str> {
 }
 
 async fn get_default_interface_ip() -> Result<String, Box<dyn std::error::Error>> {
-    let output = tokio::process::Command::new("ip")
-        .args(["route", "show", "default"])
-        .output()
-        .await?;
+    let result = tokio::time::timeout(
+        CMD_TIMEOUT,
+        tokio::process::Command::new("ip")
+            .args(["route", "show", "default"])
+            .kill_on_drop(true)
+            .output()
+    ).await;
+    
+    let output = match result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Err("Command timed out".into()),
+    };
     
     if !output.status.success() {
         return Err("ip route command failed".into());
@@ -1052,10 +1174,23 @@ async fn get_default_interface_ip() -> Result<String, Box<dyn std::error::Error>
     if let Some(idx) = dev_index {
         let interface = parts[idx];
         
-        let output = tokio::process::Command::new("ip")
-            .args(["-4", "addr", "show", interface])
-            .output()
-            .await?;
+        if !validate_interface_name(interface) {
+            return Err("Invalid interface name".into());
+        }
+        
+        let result = tokio::time::timeout(
+            CMD_TIMEOUT,
+            tokio::process::Command::new("ip")
+                .args(["-4", "addr", "show", interface])
+                .kill_on_drop(true)
+                .output()
+        ).await;
+        
+        let output = match result {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err("Command timed out".into()),
+        };
         
         let stdout = String::from_utf8_lossy(&output.stdout);
         
