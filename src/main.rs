@@ -326,125 +326,117 @@ impl cosmic::Application for Window {
             widget::Id::unique()
         ).into()
     }
-
-    fn view_window(&self, _id: Id) -> Element<'_, Message> {
-        let spacing = cosmic::theme::spacing();
+fn view_window(&self, _id: Id) -> Element<'_, Message> {
+    let spacing = cosmic::theme::spacing();
+    
+    let toggles_section = settings::section()
+        .add(settings::item::builder("Network connection(s)")
+            .toggler(self.config.show_network, |_| Message::ToggleShowNetwork))
+        .add(settings::item::builder("VPN tunnel(s)")
+            .toggler(self.config.show_vpn, |_| Message::ToggleShowVpn))
+        .add(settings::item::builder("Public IP address")
+            .toggler(self.config.show_public_ip, |_| Message::ToggleShowPublicIp))
+        .add(settings::item::builder("Local IP address")
+            .toggler(self.config.show_local_ip, |_| Message::ToggleShowLocalIp));
+    
+    static LAYOUT_NAMES: &[&str] = &[
+        "Network | IP",
+        "IP | Network",
+    ];
+    
+    static LAYOUT_PRESETS: &[LayoutPreset] = &[
+        LayoutPreset::NetworkThenIp,
+        LayoutPreset::IpThenNetwork,
+    ];
+    
+    static IP_ORDER_NAMES: &[&str] = &[
+        "Local IP | Public IP",
+        "Public IP | Local IP",
+    ];
+    
+    static IP_ORDERS: &[IpOrder] = &[
+        IpOrder::LocalThenPublic,
+        IpOrder::PublicThenLocal,
+    ];
+    
+    let current_layout_idx = LAYOUT_PRESETS
+        .iter()
+        .position(|preset| *preset == self.config.layout)
+        .unwrap_or(0);
         
-        let header = widget::row![
-            widget::text::heading("Network Info"),
-            widget::Space::new().width(Length::Fill),
-        ]
-        .align_y(Alignment::Center);
-        
-        let toggles_section = settings::section()
-            .add(settings::item::builder("Network connection(s)")
-                .toggler(self.config.show_network, |_| Message::ToggleShowNetwork))
-            .add(settings::item::builder("VPN tunnel(s)")
-                .toggler(self.config.show_vpn, |_| Message::ToggleShowVpn))
-            .add(settings::item::builder("Public IP address")
-                .toggler(self.config.show_public_ip, |_| Message::ToggleShowPublicIp))
-            .add(settings::item::builder("Local IP address")
-                .toggler(self.config.show_local_ip, |_| Message::ToggleShowLocalIp));
-        
-        static LAYOUT_NAMES: &[&str] = &[
-            "Network | IP",
-            "IP | Network",
-        ];
-        
-        static LAYOUT_PRESETS: &[LayoutPreset] = &[
-            LayoutPreset::NetworkThenIp,
-            LayoutPreset::IpThenNetwork,
-        ];
-        
-        static IP_ORDER_NAMES: &[&str] = &[
-            "Local IP | Public IP",
-            "Public IP | Local IP",
-        ];
-        
-        static IP_ORDERS: &[IpOrder] = &[
-            IpOrder::LocalThenPublic,
-            IpOrder::PublicThenLocal,
-        ];
-        
-        let current_layout_idx = LAYOUT_PRESETS
-            .iter()
-            .position(|preset| *preset == self.config.layout)
-            .unwrap_or(0);
-            
-        let current_ip_order_idx = IP_ORDERS
-            .iter()
-            .position(|order| *order == self.config.ip_order)
-            .unwrap_or(0);
-        
-        let advanced_content = widget::Column::new()
-            .push(
-                settings::section()
-                    .title("Layout")
-                    .add(widget::dropdown(
-                        LAYOUT_NAMES,
-                        Some(current_layout_idx),
-                        |idx| Message::SelectLayout(LAYOUT_PRESETS[idx])
-                    ))
-            )
-            .push(
-                settings::section()
-                    .title("IP Order")
-                    .add(widget::dropdown(
-                        IP_ORDER_NAMES,
-                        Some(current_ip_order_idx),
-                        |idx| Message::SelectIpOrder(IP_ORDERS[idx])
-                    ))
-            )
-            .push(
-                settings::section()
-                    .title("Accent Colors")
-                    .add(settings::item::builder("Network")
-                        .toggler(self.config.network_accent, |_| Message::ToggleNetworkAccent))
-                    .add(settings::item::builder("VPN")
-                        .toggler(self.config.vpn_accent, |_| Message::ToggleVpnAccent))
-                    .add(settings::item::builder("Public IP")
-                        .toggler(self.config.public_ip_accent, |_| Message::TogglePublicIpAccent))
-                    .add(settings::item::builder("Local IP")
-                        .toggler(self.config.local_ip_accent, |_| Message::ToggleLocalIpAccent))
-            )
-            .spacing(spacing.space_s);
-        
-        let advanced_section = widget::container(
-            widget::Column::new()
-                .push(
-                    widget::button::custom(
-                        widget::row![
-                            widget::text("Advanced Settings"),
-                            widget::Space::new().width(Length::Fill),
-                            widget::icon::from_name(if self.advanced_expanded {
-                                "pan-down-symbolic"
-                            } else {
-                                "pan-end-symbolic"
-                            })
-                        ]
-                        .align_y(Alignment::Center)
-                    )
-                    .on_press(Message::ToggleAdvancedSection)
-                    .width(Length::Fill)
-                )
-                .push_maybe(if self.advanced_expanded {
-                    Some(advanced_content)
-                } else {
-                    None
-                })
-                .spacing(spacing.space_s)
+    let current_ip_order_idx = IP_ORDERS
+        .iter()
+        .position(|order| *order == self.config.ip_order)
+        .unwrap_or(0);
+    
+    let advanced_content = widget::Column::new()
+        .push(
+            settings::section()
+                .title("Layout")
+                .add(widget::dropdown(
+                    LAYOUT_NAMES,
+                    Some(current_layout_idx),
+                    |idx| Message::SelectLayout(LAYOUT_PRESETS[idx])
+                ))
         )
-        .padding([spacing.space_s, 0]);
-        
-        let content = widget::Column::new()
-            .push(header)
-            .push(toggles_section)
-            .push(advanced_section)
-            .spacing(spacing.space_m)
-            .padding(spacing.space_m);
-        
-        self.core.applet.popup_container(content).into()
-    }
+        .push(
+            settings::section()
+                .title("IP Order")
+                .add(widget::dropdown(
+                    IP_ORDER_NAMES,
+                    Some(current_ip_order_idx),
+                    |idx| Message::SelectIpOrder(IP_ORDERS[idx])
+                ))
+        )
+        .push(
+            settings::section()
+                .title("Accent Colors")
+                .add(settings::item::builder("Network")
+                    .toggler(self.config.network_accent, |_| Message::ToggleNetworkAccent))
+                .add(settings::item::builder("VPN")
+                    .toggler(self.config.vpn_accent, |_| Message::ToggleVpnAccent))
+                .add(settings::item::builder("Public IP")
+                    .toggler(self.config.public_ip_accent, |_| Message::TogglePublicIpAccent))
+                .add(settings::item::builder("Local IP")
+                    .toggler(self.config.local_ip_accent, |_| Message::ToggleLocalIpAccent))
+        )
+        .spacing(spacing.space_s);
+    
+    let advanced_section = widget::container(
+        widget::Column::new()
+            .push(
+                widget::button::custom(
+                    widget::row![
+                        widget::text("Advanced Settings"),
+                        widget::Space::new().width(Length::Fill),
+                        widget::icon::from_name(if self.advanced_expanded {
+                            "pan-down-symbolic"
+                        } else {
+                            "pan-end-symbolic"
+                        })
+                    ]
+                    .align_y(Alignment::Center)
+                )
+                .on_press(Message::ToggleAdvancedSection)
+                .width(Length::Fill)
+            )
+            .push_maybe(if self.advanced_expanded {
+                Some(advanced_content)
+            } else {
+                None
+            })
+            .spacing(spacing.space_s)
+    )
+    .padding([spacing.space_s, 0]);
+    
+    let content = widget::Column::new()
+        .push(toggles_section)
+        .push(advanced_section)
+        .spacing(spacing.space_m)
+        .padding(spacing.space_m);
+    
+    self.core.applet.popup_container(content).into()
+}
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
