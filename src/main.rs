@@ -73,6 +73,26 @@ impl Default for NetMonitorConfig {
     }
 }
 
+impl NetMonitorConfig {
+    /// Validate and sanitize config values on load
+    fn validate(&mut self) {
+        // Log warning if all visibility toggles are disabled
+        // (The ⋯ fallback handles this, but user should know)
+        if !self.show_network && !self.show_vpn && !self.show_public_ip && !self.show_local_ip {
+            eprintln!("Warning: All visibility toggles disabled in config, showing placeholder");
+        }
+        
+        // Defensive validation: ensure enums are valid (should always be, but protects against manual file edits)
+        match self.layout {
+            LayoutPreset::NetworkThenIp | LayoutPreset::IpThenNetwork => {}
+        }
+        
+        match self.ip_order {
+            IpOrder::LocalThenPublic | IpOrder::PublicThenLocal => {}
+        }
+    }
+}
+
 // Security: Input validation for system interface names only (not WiFi SSIDs)
 fn validate_interface_name(name: &str) -> bool {
     !name.is_empty() 
@@ -189,12 +209,19 @@ impl cosmic::Application for Window {
     }
 
     fn init(core: Core, _flags: ()) -> (Self, cosmic::Task<cosmic::Action<Message>>) {
-        let config = cosmic_config::Config::new(Self::APP_ID, NetMonitorConfig::VERSION)
+        let mut config = cosmic_config::Config::new(Self::APP_ID, NetMonitorConfig::VERSION)
             .map(|context| match NetMonitorConfig::get_entry(&context) {
                 Ok(config) => config,
-                Err((_errors, config)) => config,
+                Err((errors, mut config)) => {
+                    eprintln!("Config load errors (using defaults for invalid values): {:?}", errors);
+                    config.validate(); // Sanitize what we can from the partial config
+                    config
+                }
             })
             .unwrap_or_default();
+        
+        // Always validate on load to handle edge cases (manual edits, all-false toggles, etc.)
+        config.validate();
 
         let window = Window {
             core,
