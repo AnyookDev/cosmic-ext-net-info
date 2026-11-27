@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use tokio::time;
 
-const APP_ID: &str = "com.example.CosmicNetInfo";
+const APP_ID: &str = "io.github.AnyookDev.cosmic-ext-net-info";
 const NETWORK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const PUBLIC_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const CMD_TIMEOUT: Duration = Duration::from_secs(2);

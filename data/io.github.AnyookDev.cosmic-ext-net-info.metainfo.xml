@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.AnyookDev.cosmic-ext-net-info</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <project_group>COSMIC</project_group>
+  <name>Network Info</name>
+  <summary>Display network, VPN, and IP address information</summary>
+  <description>
+    <p>A COSMIC desktop applet that displays network connection status, VPN tunnels, public IP address, and local IP address in the panel.</p>
+    <p>Features:</p>
+    <ul>
+      <li>WiFi and Ethernet connection display</li>
+      <li>VPN tunnel detection (WireGuard, OpenVPN)</li>
+      <li>Public IP address fetching</li>
+      <li>Local IP address display</li>
+      <li>Configurable display modes and accent colors</li>
+    </ul>
+  </description>
+  <developer id="io.github.anyookdev">
+    <name>AnyookDev</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <icon type="stock">io.github.AnyookDev.cosmic-ext-net-info</icon>
+  <categories>
+    <category>System</category>
+    <category>Network</category>
+  </categories>
+  <provides>
+    <id>com.system76.CosmicApplet</id>
+    <binary>cosmic-ext-net-info</binary>
+  </provides>
+  <launchable type="desktop-id">io.github.AnyookDev.cosmic-ext-net-info.desktop</launchable>
+  <url type="homepage">https://github.com/AnyookDev/cosmic-ext-net-info</url>
+  <url type="bugtracker">https://github.com/AnyookDev/cosmic-ext-net-info/issues</url>
+  <releases>
+    <release version="0.1.0" date="2026-11-27">
+      <description>
+        <p>Initial release: network, VPN, and IP address display for the COSMIC panel.</p>
+      </description>
+    </release>
+  </releases>
+</component>

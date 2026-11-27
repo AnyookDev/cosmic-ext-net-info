@@ -1,5 +1,5 @@
-name := 'cosmic-net-info'
-export APPID := 'com.example.CosmicNetInfo'
+name := 'cosmic-ext-net-info'
+export APPID := 'io.github.AnyookDev.cosmic-ext-net-info'
 
 # Local user installation paths (no sudo needed)
 home := env_var('HOME')
@@ -101,7 +101,7 @@ clean:
 
 # Run with logging for debugging
 run:
-    RUST_LOG=cosmic_net_monitor=info,libcosmic=warn,cosmic::applet=debug cargo run
+    RUST_LOG=cosmic_ext_net_info=info,libcosmic=warn,cosmic::applet=debug cargo run
 
 # Run the installed version
 run-installed:

@@ -2,10 +2,10 @@
 Name=Network Info
 Comment=Display network, VPN, and IP address information
 Type=Application
-Exec=cosmic-net-info
+Exec=cosmic-ext-net-info
 Terminal=false
 Categories=System;
-Icon=com.example.CosmicNetInfo
+Icon=io.github.AnyookDev.cosmic-ext-net-info
 StartupNotify=true
 NoDisplay=true
 X-CosmicApplet=true
