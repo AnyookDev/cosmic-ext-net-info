@@ -1,6 +1,10 @@
 /target/
 **/*.rs.bk
 Cargo.lock
+
+# Personal working notes — not for publication
+ROADMAP.md
+HANDOFF.md
 *.swp
 *.swo
 *~
