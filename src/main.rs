@@ -134,6 +134,43 @@ impl NetworkInfo {
         self.wifi_networks.is_empty() && self.ethernet_interfaces.is_empty()
     }
 
+    /// Full detail for the panel tooltip (Phase 3.2).
+    ///
+    /// The panel item must stay narrow, so it shows an abbreviated form; this is
+    /// where the complete picture goes — every connection, both full IPs, and
+    /// tunnel state. Pure, so it is unit-tested like the other formatters.
+    pub fn format_tooltip(&self, public_ip: &str, local_ip: &str) -> String {
+        let mut lines: Vec<String> = Vec::new();
+
+        if self.wifi_networks.is_empty() {
+            lines.push("WiFi: —".to_string());
+        } else {
+            lines.push(format!("WiFi: {}", self.wifi_networks.join(", ")));
+        }
+
+        if self.ethernet_interfaces.is_empty() {
+            lines.push("Ethernet: —".to_string());
+        } else {
+            lines.push(format!("Ethernet: {}", self.ethernet_interfaces.join(", ")));
+        }
+
+        match self.default_interface.as_deref() {
+            Some(iface) => lines.push(format!("Default route: {iface}")),
+            None => lines.push("Default route: —".to_string()),
+        }
+
+        if self.vpn_tunnels.is_empty() {
+            lines.push("VPN: none".to_string());
+        } else {
+            lines.push(format!("VPN: {}", self.vpn_tunnels.join(", ")));
+        }
+
+        lines.push(format!("Public IP: {public_ip}"));
+        lines.push(format!("Local IP: {local_ip}"));
+
+        lines.join("\n")
+    }
+
     pub fn format_networks(&self) -> String {
         if self.is_offline() {
             return "Offline".to_string();
@@ -212,6 +249,9 @@ pub struct Window {
 pub enum Message {
     TogglePopup,
     PopupClosed(Id),
+    /// Surface actions from the tooltip widget (Phase 3.2). The tooltip is a
+    /// Wayland subsurface, so it drives itself through the surface action API.
+    Surface(cosmic::surface::Action<Message>),
     SelectLayout(LayoutPreset),
     SelectIpOrder(IpOrder),
     ToggleShowNetwork,
@@ -389,11 +429,26 @@ impl cosmic::Application for Window {
             }
         };
 
-        widget::autosize::autosize(
+        let content = widget::autosize::autosize(
             widget::mouse_area(content).on_press(Message::TogglePopup),
             self.autosize_id.clone(),
-        )
-        .into()
+        );
+
+        // Phase 3.2: full detail on hover. The tooltip is a Wayland subsurface
+        // owned by the panel, so it is driven through surface actions rather
+        // than by our own state. `has_popup` suppresses it while the settings
+        // popup is open.
+        self.core
+            .applet
+            .applet_tooltip::<Message>(
+                content,
+                self.network_info
+                    .format_tooltip(&self.public_display, &self.local_display),
+                self.popup.is_some(),
+                Message::Surface,
+                None,
+            )
+            .into()
     }
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
@@ -592,6 +647,9 @@ impl cosmic::Application for Window {
                     self.popup = None;
                     self.advanced_expanded = false;
                 }
+            }
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(action));
             }
             Message::SelectLayout(layout) => {
                 self.config.layout = layout;
@@ -1114,5 +1172,56 @@ mod tests {
             default_interface: None,
         };
         assert_eq!(info.format_vpn(), "wg0 tun0");
+    }
+
+    // ---- tooltip (Phase 3.2) ----------------------------------------------
+
+    #[test]
+    fn tooltip_lists_all_detail() {
+        let info = NetworkInfo {
+            wifi_networks: vec!["Home".to_string()],
+            ethernet_interfaces: vec!["Wired connection 1".to_string()],
+            vpn_tunnels: vec!["wg0".to_string()],
+            default_interface: Some("Wired connection 1".to_string()),
+        };
+        let tip = info.format_tooltip("203.0.113.5", "192.168.1.20");
+        assert!(tip.contains("WiFi: Home"), "{tip}");
+        assert!(tip.contains("Ethernet: Wired connection 1"), "{tip}");
+        assert!(tip.contains("Default route: Wired connection 1"), "{tip}");
+        assert!(tip.contains("VPN: wg0"), "{tip}");
+        assert!(tip.contains("Public IP: 203.0.113.5"), "{tip}");
+        assert!(tip.contains("Local IP: 192.168.1.20"), "{tip}");
+    }
+
+    #[test]
+    fn tooltip_marks_absent_things_as_dashes() {
+        // Offline with no VPN: every section still appears, so the tooltip does
+        // not change shape between states.
+        let info = NetworkInfo {
+            wifi_networks: vec![],
+            ethernet_interfaces: vec![],
+            vpn_tunnels: vec![],
+            default_interface: None,
+        };
+        let tip = info.format_tooltip("Offline", "No Network");
+        assert!(tip.contains("WiFi: —"), "{tip}");
+        assert!(tip.contains("Ethernet: —"), "{tip}");
+        assert!(tip.contains("Default route: —"), "{tip}");
+        assert!(tip.contains("VPN: none"), "{tip}");
+    }
+
+    #[test]
+    fn tooltip_shows_full_ipv6_unabbreviated() {
+        // The tooltip is the reveal surface for 3.1's abbreviation: the full
+        // address must appear here even when the panel shows a shortened form.
+        let info = NetworkInfo {
+            wifi_networks: vec![],
+            ethernet_interfaces: vec!["enp1s0".to_string()],
+            vpn_tunnels: vec![],
+            default_interface: Some("enp1s0".to_string()),
+        };
+        let full = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+        let tip = info.format_tooltip(full, full);
+        assert!(tip.contains(full), "{tip}");
     }
 }
