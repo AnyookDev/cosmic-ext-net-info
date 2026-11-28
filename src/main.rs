@@ -622,7 +622,16 @@ impl cosmic::Application for Window {
             //
             // Whitespace-only separators count as blank, so a config holding
             // `" "` or a stray newline does not add a second gap.
-            let mut row = widget::Row::new().spacing(cosmic::theme::spacing().space_xs);
+            //
+            // `space_xxs` (8px on Standard density), not `space_xs` (12px).
+            // v0.1.0's internal gap was the two literal spaces in
+            // `text("  ")` — about 8px — and 12px read as though each item
+            // were its own applet. For reference, the panel puts *separate*
+            // applets 0px apart (`panel_config.rs` spacing default is 0), so a
+            // gap wider than that made the items look further apart than
+            // genuinely distinct applets are. The token still tracks the
+            // user's density setting rather than being a fixed pixel value.
+            let mut row = widget::Row::new().spacing(cosmic::theme::spacing().space_xxs);
             let last = elements.len() - 1;
             let separator = self.config.separator.as_str();
             let show_separator = !separator.trim().is_empty();
