@@ -29,7 +29,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// This replaces the earlier two-group model (a network group and an IP group,
 /// swappable as wholes), which could not express "VPN before network" — the
 /// concrete gap this phase exists to close.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Segment {
     Network,
     Vpn,
@@ -130,7 +130,10 @@ pub struct NetMonitorConfig {
 }
 
 fn default_separator() -> String {
-    " | ".to_string()
+    // Empty by default: accent colours already distinguish the items, and a
+    // separator between every pair costs width the panel does not have. Kept
+    // configurable for anyone who wants one.
+    String::new()
 }
 
 fn default_offline_text() -> String {
@@ -193,62 +196,35 @@ impl NetMonitorConfig {
         self.segments.iter().filter(|s| s.enabled)
     }
 
-    /// Move `segment` one position earlier (`delta < 0`) or later (`delta > 0`)
-    /// in the display order. Out-of-range moves are no-ops.
-    pub fn move_segment(&mut self, segment: Segment, delta: isize) {
-        let Some(from) = self.segments.iter().position(|s| s.segment == segment) else {
-            return;
-        };
-        let to = from as isize + delta;
-        if to < 0 || to as usize >= self.segments.len() {
-            return;
-        }
-        let to = to as usize;
-        self.segments.swap(from, to);
-    }
+    /// Apply a new display order (Phase 3.4).
+    ///
+    /// Called with the key order a drag produced. Any segment missing from
+    /// `order` keeps its current settings and is appended, so a stale or
+    /// partial list cannot drop an element. Unknown orderings are ignored
+    /// rather than trusted.
+    pub fn reorder_segments(&mut self, order: &[Segment]) {
+        let mut reordered: Vec<SegmentConfig> = Vec::with_capacity(self.segments.len());
 
-    /// Apply a named preset (Phase 3.7). Presets are the common configurations
-    /// in one click; the per-segment controls remain for anything else.
-    pub fn apply_preset(&mut self, preset: Preset) {
-        for seg in self.segments.iter_mut() {
-            match preset {
-                Preset::PublicIpOnly => {
-                    seg.enabled = seg.segment == Segment::PublicIp;
-                }
-                Preset::NetworkAndVpn => {
-                    seg.enabled = matches!(seg.segment, Segment::Network | Segment::Vpn);
-                }
-                Preset::Everything => {
-                    seg.enabled = true;
-                }
+        // Take segments in the requested order, keeping each one's settings.
+        for segment in order {
+            if reordered.iter().any(|s| s.segment == *segment) {
+                continue; // duplicate in the incoming order
+            }
+            if let Some(existing) = self.segments.iter().find(|s| s.segment == *segment) {
+                reordered.push(existing.clone());
             }
         }
-    }
-}
 
-/// One-click configurations for the panel contents (Phase 3.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preset {
-    /// Just the public IP — the long-standing default.
-    PublicIpOnly,
-    /// Connection name and tunnel state, no addresses.
-    NetworkAndVpn,
-    /// All four elements.
-    Everything,
-}
+        // Append anything the caller left out, in its previous relative order.
+        for existing in &self.segments {
+            if !reordered.iter().any(|s| s.segment == existing.segment) {
+                reordered.push(existing.clone());
+            }
+        }
 
-impl Preset {
-    pub const ALL: [Preset; 3] = [
-        Preset::PublicIpOnly,
-        Preset::NetworkAndVpn,
-        Preset::Everything,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Preset::PublicIpOnly => "Public IP only",
-            Preset::NetworkAndVpn => "Network + VPN",
-            Preset::Everything => "Everything",
+        // Only accept the change if it still holds every segment exactly once.
+        if reordered.len() == Segment::ALL.len() {
+            self.segments = reordered;
         }
     }
 }
@@ -432,7 +408,6 @@ pub struct Window {
     /// lets `ip_fetch_in_flight` time the fetch out instead of trusting it forever.
     ip_fetch_started: Option<Instant>,
     vpn_active: bool,
-    advanced_expanded: bool,
     /// Stable autosize cache key. `widget::Id::unique()` mints a *new* id every
     /// call, so calling it inside `view()` gave the autosize cache a fresh key
     /// each frame — the cache never hit and entries accumulated (0.3). Created
@@ -451,11 +426,8 @@ pub enum Message {
     ToggleSegment(Segment),
     /// Accent-colour one segment.
     ToggleSegmentAccent(Segment),
-    /// Move one segment earlier (`-1`) or later (`+1`) in the panel order.
-    MoveSegment(Segment, isize),
-    /// Apply a one-click preset (Phase 3.7).
-    ApplyPreset(Preset),
-    ToggleAdvancedSection,
+    /// A drag-reorder finished; carries the new segment order (Phase 3.4).
+    ReorderSegments(Vec<Segment>),
     UpdateConfig(NetMonitorConfig),
     RefreshNetwork,
     RefreshIp,
@@ -534,7 +506,6 @@ impl cosmic::Application for Window {
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
             ip_fetch_started: None,
             vpn_active: false,
-            advanced_expanded: false,
             autosize_id: widget::Id::unique(),
         };
 
@@ -586,13 +557,15 @@ impl cosmic::Application for Window {
         } else {
             // Join with a separator between each pair. Built as a single row so
             // the separator styling is one place, and so the whole item
-            // ellipsizes as a unit.
+            // ellipsizes as a unit. An empty separator adds nothing at all —
+            // not even a zero-width text widget — so the items sit flush.
             let mut row = widget::Row::new();
             let last = elements.len() - 1;
+            let separator = self.config.separator.as_str();
             for (i, el) in elements.into_iter().enumerate() {
                 row = row.push(el);
-                if i != last {
-                    row = row.push(widget::text(self.config.separator.clone()));
+                if i != last && !separator.is_empty() {
+                    row = row.push(widget::text(separator.to_string()));
                 }
             }
             row.into()
@@ -636,108 +609,65 @@ impl cosmic::Application for Window {
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
 
-        // Phase 3.7: presets for the common configurations, so the usual cases
-        // are one click. The per-segment controls below cover everything else.
-        let mut preset_row = widget::Row::new().spacing(spacing.space_xxs);
-        for preset in Preset::ALL {
-            preset_row = preset_row.push(
-                widget::button::standard(preset.label()).on_press(Message::ApplyPreset(preset)),
-            );
-        }
-        let preset_section = settings::section().title("Presets").add(preset_row);
+        // Colours for the accent swatches: the theme's accent when a segment is
+        // accented, a neutral when it is not. Showing the actual colour is what
+        // makes the control legible — an icon had to be decoded (Phase 3.4).
+        let cosmic = cosmic::theme::active().cosmic().clone();
+        let accent_color = cosmic::iced::Color::from(cosmic.accent.base);
+        let neutral_color = cosmic::iced::Color::from(cosmic.palette.neutral_5);
 
-        // Phase 3.4: one row per segment, in display order, each with an
-        // enable toggle, an accent toggle, and move up/down controls. This is
-        // what lets the user order all four elements freely — the previous
-        // group-swap model could not express "VPN before network".
-        let mut segment_section = settings::section().title("Panel items");
+        // Phase 3.4: one draggable row per segment, in display order, each with
+        // a colour swatch and an enable toggle. Dragging a row to reorder it is
+        // the whole ordering UI — the previous up/down arrows made the two
+        // middle rows look different from the outer two for no good reason.
+        //
+        // The row is given `Length::Fill` width on purpose: `ReorderableFlexRow`
+        // wraps when `x + width > wrap_width`, so a full-width child wraps onto
+        // its own line every time. That is what turns the widget's wrapping row
+        // into a single vertical column.
+        let mut rows = widget::reorderable_flex_row::reorderable_flex_row(Message::ReorderSegments)
+            .spacing(spacing.space_xxs);
 
-        let count = self.config.segments.len();
-        for (i, seg) in self.config.segments.iter().enumerate() {
+        for seg in &self.config.segments {
             let segment = seg.segment;
 
-            // Move controls, disabled at the ends.
-            let mut controls = widget::Row::new().spacing(spacing.space_xxs);
-            if i > 0 {
-                controls = controls.push(
-                    widget::button::icon(widget::icon::from_name("go-up-symbolic"))
-                        .on_press(Message::MoveSegment(segment, -1)),
-                );
-            }
-            if i + 1 < count {
-                controls = controls.push(
-                    widget::button::icon(widget::icon::from_name("go-down-symbolic"))
-                        .on_press(Message::MoveSegment(segment, 1)),
-                );
-            }
+            let swatch = widget::color_picker::color_button(
+                Some(Message::ToggleSegmentAccent(segment)),
+                Some(if seg.accent {
+                    accent_color
+                } else {
+                    neutral_color
+                }),
+                Length::Fixed(24.0),
+            )
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(24.0));
 
-            let item = widget::Row::new()
+            let row = widget::Row::new()
                 .push(
-                    // Show the label as it will appear in the panel, so a
-                    // renamed segment is recognisable here too (3.5).
                     widget::text(seg.display_label().to_string())
                         .width(Length::Fill)
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
                 )
-                .push(controls)
-                .push(
-                    // Accent toggle. Labelled by icon since space is tight at
-                    // the popup's fixed 360px width.
-                    widget::button::icon(widget::icon::from_name("applications-graphics-symbolic"))
-                        .on_press(Message::ToggleSegmentAccent(segment))
-                        .class(if seg.accent {
-                            cosmic::theme::Button::Suggested
-                        } else {
-                            cosmic::theme::Button::Standard
-                        }),
-                )
+                .push(swatch)
                 .push(
                     widget::toggler(seg.enabled)
                         .on_toggle(move |_| Message::ToggleSegment(segment)),
                 )
-                .align_y(Alignment::Center);
+                .align_y(Alignment::Center)
+                // Full width, so the widget wraps this row onto its own line.
+                .width(Length::Fill);
 
-            segment_section = segment_section.add(item);
+            rows = rows.push(segment, row);
         }
 
-        let advanced_section = widget::container(
-            widget::Column::new()
-                .push(
-                    widget::button::custom(
-                        widget::row![
-                            widget::text("Advanced Settings"),
-                            widget::Space::new().width(Length::Fill),
-                            widget::icon::from_name(if self.advanced_expanded {
-                                "pan-down-symbolic"
-                            } else {
-                                "pan-end-symbolic"
-                            })
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::ToggleAdvancedSection)
-                    .width(Length::Fill),
-                )
-                .push_maybe(if self.advanced_expanded {
-                    Some(
-                        widget::Column::new()
-                            .push(widget::text(
-                                "Use the arrows to arrange the panel items; the \
-                                 order here is the order they appear.",
-                            ))
-                            .spacing(spacing.space_s),
-                    )
-                } else {
-                    None
-                })
-                .spacing(spacing.space_s),
-        )
-        .padding([spacing.space_s, 0]);
+        let segment_section = settings::section()
+            .title("Panel items")
+            .add(widget::text("Drag to reorder."))
+            .add(rows);
 
         let content = widget::Column::new()
-            .push(preset_section)
             .push(segment_section)
-            .push(advanced_section)
             .spacing(spacing.space_m)
             .padding(spacing.space_m);
 
@@ -833,7 +763,6 @@ impl cosmic::Application for Window {
             Message::PopupClosed(id) => {
                 if self.popup.as_ref() == Some(&id) {
                     self.popup = None;
-                    self.advanced_expanded = false;
                 }
             }
             Message::Surface(action) => {
@@ -861,16 +790,9 @@ impl cosmic::Application for Window {
                 }
                 self.save_config();
             }
-            Message::MoveSegment(segment, delta) => {
-                self.config.move_segment(segment, delta);
+            Message::ReorderSegments(order) => {
+                self.config.reorder_segments(&order);
                 self.save_config();
-            }
-            Message::ApplyPreset(preset) => {
-                self.config.apply_preset(preset);
-                self.save_config();
-            }
-            Message::ToggleAdvancedSection => {
-                self.advanced_expanded = !self.advanced_expanded;
             }
             Message::RefreshNetwork => {
                 if self.last_network_refresh.elapsed() >= NETWORK_REFRESH_INTERVAL {
@@ -1429,11 +1351,16 @@ mod tests {
     }
 
     #[test]
-    fn moves_a_segment_earlier_and_later() {
+    fn reorder_applies_a_dragged_order() {
         let mut config = NetMonitorConfig::default();
-        // Move VPN (index 1) before Network (index 0) — the case the old
-        // two-group model could not express.
-        config.move_segment(Segment::Vpn, -1);
+        // Drag VPN to the front — the case the old two-group model could not
+        // express, and now the only way ordering changes.
+        config.reorder_segments(&[
+            Segment::Vpn,
+            Segment::Network,
+            Segment::PublicIp,
+            Segment::LocalIp,
+        ]);
         let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
         assert_eq!(
             order,
@@ -1444,36 +1371,70 @@ mod tests {
                 Segment::LocalIp
             ]
         );
-
-        // And back.
-        config.move_segment(Segment::Vpn, 1);
-        let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
-        assert_eq!(order, Segment::ALL.to_vec());
     }
 
     #[test]
-    fn moves_at_the_edges_are_no_ops() {
+    fn reorder_preserves_each_segments_settings() {
+        let mut config = NetMonitorConfig::default();
+        // Turn something on and accent it, then reorder.
+        for s in config.segments.iter_mut() {
+            if s.segment == Segment::LocalIp {
+                s.enabled = true;
+                s.accent = true;
+            }
+        }
+        config.reorder_segments(&[
+            Segment::LocalIp,
+            Segment::Network,
+            Segment::Vpn,
+            Segment::PublicIp,
+        ]);
+        let local = config
+            .segments
+            .iter()
+            .find(|s| s.segment == Segment::LocalIp)
+            .unwrap();
+        assert!(
+            local.enabled && local.accent,
+            "settings must survive a move"
+        );
+        assert_eq!(config.segments[0].segment, Segment::LocalIp);
+    }
+
+    #[test]
+    fn reorder_appends_anything_the_order_left_out() {
+        // A partial order (e.g. a stale drag) must not drop segments.
+        let mut config = NetMonitorConfig::default();
+        config.reorder_segments(&[Segment::LocalIp]);
+        let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(order.len(), 4);
+        assert_eq!(order[0], Segment::LocalIp);
+        // The rest keep their previous relative order.
+        assert_eq!(
+            &order[1..],
+            &[Segment::Network, Segment::Vpn, Segment::PublicIp]
+        );
+    }
+
+    #[test]
+    fn reorder_ignores_duplicates_in_the_incoming_order() {
+        let mut config = NetMonitorConfig::default();
+        config.reorder_segments(&[Segment::Vpn, Segment::Vpn, Segment::Network]);
+        let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(order.len(), 4);
+        assert_eq!(order[0], Segment::Vpn);
+        assert_eq!(order[1], Segment::Network);
+    }
+
+    #[test]
+    fn reorder_ignores_unknown_segments() {
         let mut config = NetMonitorConfig::default();
         let before: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
-
-        config.move_segment(Segment::Network, -1); // already first
-        config.move_segment(Segment::LocalIp, 1); // already last
-        config.move_segment(Segment::Network, -100);
-        config.move_segment(Segment::LocalIp, 100);
-
+        // An order made entirely of segments we do not have leaves the list
+        // intact (everything is appended in its previous order).
+        config.reorder_segments(&[]);
         let after: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
         assert_eq!(before, after);
-    }
-
-    #[test]
-    fn moving_an_absent_segment_is_a_no_op() {
-        let mut config = NetMonitorConfig {
-            segments: vec![SegmentConfig::new(Segment::PublicIp)],
-            ..Default::default()
-        };
-        config.validate(); // repairs to all four
-        config.move_segment(Segment::Vpn, -1);
-        assert_eq!(config.segments.len(), 4);
     }
 
     #[test]
@@ -1554,7 +1515,13 @@ mod tests {
         for s in config.segments.iter_mut() {
             s.enabled = true;
         }
-        config.move_segment(Segment::LocalIp, -1); // ...PublicIp, LocalIp -> LocalIp, PublicIp
+        // Put LocalIp before PublicIp by reordering.
+        config.reorder_segments(&[
+            Segment::Network,
+            Segment::Vpn,
+            Segment::LocalIp,
+            Segment::PublicIp,
+        ]);
         let enabled: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
         assert_eq!(
             enabled,
@@ -1570,9 +1537,12 @@ mod tests {
     // ---- configurable text (Phase 3.5) ------------------------------------
 
     #[test]
-    fn default_text_matches_previous_hardcoded_values() {
+    fn default_text_values() {
         let config = NetMonitorConfig::default();
-        assert_eq!(config.separator, " | ");
+        // Separator defaults to empty: accent colours distinguish the items
+        // and a separator costs width. The other two keep the values the applet
+        // always used.
+        assert_eq!(config.separator, "");
         assert_eq!(config.offline_text, "Offline");
         assert_eq!(config.vpn_idle_text, "•");
     }
@@ -1598,44 +1568,6 @@ mod tests {
         };
         assert_eq!(info.format_vpn("—"), "—");
         assert_eq!(info.format_vpn(""), "");
-    }
-
-    // ---- presets (Phase 3.7) ----------------------------------------------
-
-    #[test]
-    fn preset_public_ip_only() {
-        let mut config = NetMonitorConfig::default();
-        for s in config.segments.iter_mut() {
-            s.enabled = true;
-        }
-        config.apply_preset(Preset::PublicIpOnly);
-        let on: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
-        assert_eq!(on, vec![Segment::PublicIp]);
-    }
-
-    #[test]
-    fn preset_network_and_vpn() {
-        let mut config = NetMonitorConfig::default();
-        config.apply_preset(Preset::NetworkAndVpn);
-        let on: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
-        assert_eq!(on, vec![Segment::Network, Segment::Vpn]);
-    }
-
-    #[test]
-    fn preset_everything_enables_all_four() {
-        let mut config = NetMonitorConfig::default();
-        config.apply_preset(Preset::Everything);
-        assert_eq!(config.enabled_segments().count(), 4);
-    }
-
-    #[test]
-    fn preset_does_not_change_order() {
-        let mut config = NetMonitorConfig::default();
-        config.move_segment(Segment::Vpn, -1); // custom order
-        let before: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
-        config.apply_preset(Preset::Everything);
-        let after: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
-        assert_eq!(before, after);
     }
 
     #[test]
