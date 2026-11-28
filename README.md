@@ -13,7 +13,7 @@ through the day.
 - VPN tunnel detection (WireGuard, OpenVPN, and anything else with a netdev)
 - Public IP address, fetched over HTTPS with a fallback endpoint
 - Local IP address
-- Per-element visibility toggles, accent colours, and layout presets
+- Per-element visibility toggles, accent colours, and drag-to-reorder
 - Sensible defaults; the rest is configurable via the config files (below)
 
 ## Screenshot
@@ -90,7 +90,8 @@ will be updated when the Flathub submission lands.
 ## Configuration
 
 Left-click the applet to open its settings. That covers the common cases:
-presets, which elements are shown, their order, and their accent colours.
+which elements are shown, their order (drag a row to move it), and each
+element's accent colour.
 
 Everything else lives in config files. COSMIC stores config as **one file per
 key**, not a single file — each key is pretty-printed RON in its own
@@ -108,7 +109,7 @@ Available keys:
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `segments` | list | see below | The panel elements, **in display order** |
-| `separator` | string | `" | "` | Text between adjacent panel items |
+| `separator` | string | `""` (none) | Text between adjacent panel items |
 | `offline_text` | string | `"Offline"` | Shown when there is no connection |
 | `vpn_idle_text` | string | `"•"` | Shown when no tunnel is up |
 
