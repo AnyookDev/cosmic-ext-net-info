@@ -89,36 +89,51 @@ will be updated when the Flathub submission lands.
 
 ## Configuration
 
-Right-click the applet and open its settings for the common options. Everything
-else lives in config files.
+Left-click the applet to open its settings. That covers the common cases:
+presets, which elements are shown, their order, and their accent colours.
 
-COSMIC stores config as **one file per key**, not a single file — each key is
-pretty-printed RON in its own extensionless file:
+Everything else lives in config files. COSMIC stores config as **one file per
+key**, not a single file — each key is pretty-printed RON in its own
+extensionless file:
 
 ```
-~/.config/cosmic/io.github.AnyookDev.cosmic-ext-net-info/v2/<field_name>
+~/.config/cosmic/io.github.AnyookDev.cosmic-ext-net-info/v3/<field_name>
 ```
 
-For example, to turn off accent colours for the VPN element, edit
-`.../v2/vpn_accent` and set it to `false`.
+For example, to change the text shown when there is no connection, edit
+`.../v3/offline_text` and set it to `"No connection"`.
 
 Available keys:
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `layout` | enum | `NetworkThenIp` | `NetworkThenIp` or `IpThenNetwork` |
-| `ip_order` | enum | `PublicThenLocal` | `PublicThenLocal` or `LocalThenPublic` |
-| `show_network` | bool | `false` | Show the network connection |
-| `show_vpn` | bool | `false` | Show VPN tunnel state |
-| `show_public_ip` | bool | `true` | Show the public IP |
-| `show_local_ip` | bool | `false` | Show the local IP |
-| `network_accent` | bool | `true` | Accent-colour the network element |
-| `vpn_accent` | bool | `false` | Accent-colour the VPN element |
-| `public_ip_accent` | bool | `true` | Accent-colour the public IP |
-| `local_ip_accent` | bool | `false` | Accent-colour the local IP |
+| `segments` | list | see below | The panel elements, **in display order** |
+| `separator` | string | `" | "` | Text between adjacent panel items |
+| `offline_text` | string | `"Offline"` | Shown when there is no connection |
+| `vpn_idle_text` | string | `"•"` | Shown when no tunnel is up |
 
-Changing the schema bumps the `v2` in the path; the loader migrates existing
-config from the previous version automatically.
+Each entry in `segments` has:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `segment` | enum | `Network`, `Vpn`, `PublicIp`, or `LocalIp` |
+| `enabled` | bool | Whether it appears in the panel |
+| `accent` | bool | Whether it is accent-coloured |
+| `label` | string | Optional override; empty uses the built-in name |
+
+The **order of `segments` is the order they appear in the panel**. The default
+is `Network, Vpn, PublicIp, LocalIp` with only `PublicIp` enabled.
+
+A malformed `segments` list is repaired on load rather than rejected:
+duplicates are dropped (keeping the first), and any missing segment is appended
+with defaults — so a hand-edited file cannot leave the panel in a broken state.
+
+### Version note
+
+The schema is at `v3`. The `v2` layout used separate `show_*` and `*_accent`
+booleans and could not express a free ordering; **v2 settings are not migrated**,
+so a customised v2 configuration returns to defaults once. The defaults did not
+change, so most users will notice nothing.
 
 ## How it works
 
