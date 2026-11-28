@@ -630,14 +630,19 @@ impl cosmic::Application for Window {
         } else if elements.len() == 1 {
             elements.remove(0)
         } else {
-            // Join with a separator between each pair. Built as a single row so
-            // the separator styling is one place, and so the whole item
-            // ellipsizes as a unit. A blank separator adds nothing at all — not
-            // even a zero-width text widget — so the items sit flush.
+            // Space the items apart, then insert the separator between each pair
+            // if one is configured.
             //
-            // Whitespace-only counts as blank: a config file holding `" "` or a
-            // stray newline should not reserve space.
-            let mut row = widget::Row::new();
+            // The spacing is the Row's own, not part of the separator text. The
+            // earlier version relied on the separator string carrying spaces
+            // (the pre-Phase-3 code used "  |  " and "  "), so when the
+            // separator default became empty the items ran together and read as
+            // `vpnnetworklocalippublicip`. Giving the Row a spacing keeps the
+            // gap whether or not a separator is set.
+            //
+            // Whitespace-only separators count as blank, so a config holding
+            // `" "` or a stray newline does not add a second gap.
+            let mut row = widget::Row::new().spacing(cosmic::theme::spacing().space_xs);
             let last = elements.len() - 1;
             let separator = self.config.separator.as_str();
             let show_separator = !separator.trim().is_empty();
