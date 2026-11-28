@@ -186,6 +186,15 @@ impl NetMonitorConfig {
 
         self.segments = repaired;
 
+        // The separator default changed from " | " to empty. A config written
+        // before that change persists " | " explicitly, and a persisted value
+        // beats a default — so the new default would never be seen. Treat the
+        // exact old default as unset, since it was never a deliberate choice.
+        // Any other value (including a user-typed separator) is respected.
+        if self.separator == " | " {
+            self.separator = default_separator();
+        }
+
         if self.enabled_segments().next().is_none() {
             eprintln!("Warning: All segments disabled in config, showing placeholder");
         }
@@ -370,6 +379,38 @@ const MAX_PANEL_IP_CHARS: usize = 18;
 /// visible, e.g. `2001:0db8:85a3:0000:0000:8a2e:0370:7334` becomes
 /// `2001:0db8:85…7334`.
 ///
+/// The drag-handle glyph for a draggable item row, compiled in.
+const GRIP_ICON: &[u8] = include_bytes!("../data/icons/grip-lines-symbolic.svg");
+
+/// A hairline outline for a draggable item row (Phase 3.4).
+///
+/// Follows libcosmic's own convention (see `spin_button::container_style`):
+/// the border uses the theme's component border colour, and is thickened only
+/// under high contrast. That keeps the row visible in every theme without
+/// drawing a heavy box.
+fn item_outline(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    let cosmic_theme = theme.cosmic();
+    let current = theme.current_container();
+
+    let width = if theme.theme_type.is_high_contrast() {
+        2.0
+    } else {
+        1.0
+    };
+
+    cosmic::iced::widget::container::Style {
+        text_color: Some(current.on.into()),
+        icon_color: Some(current.on.into()),
+        background: None,
+        border: cosmic::iced::Border {
+            radius: cosmic_theme.corner_radii.radius_s.into(),
+            width,
+            color: current.component.border.into(),
+        },
+        ..Default::default()
+    }
+}
+
 /// The full address remains available in the tooltip (3.2), which is why this
 /// is applied at render time rather than to the stored value.
 fn abbreviate_ip(ip: &str) -> String {
@@ -557,14 +598,18 @@ impl cosmic::Application for Window {
         } else {
             // Join with a separator between each pair. Built as a single row so
             // the separator styling is one place, and so the whole item
-            // ellipsizes as a unit. An empty separator adds nothing at all —
-            // not even a zero-width text widget — so the items sit flush.
+            // ellipsizes as a unit. A blank separator adds nothing at all — not
+            // even a zero-width text widget — so the items sit flush.
+            //
+            // Whitespace-only counts as blank: a config file holding `" "` or a
+            // stray newline should not reserve space.
             let mut row = widget::Row::new();
             let last = elements.len() - 1;
             let separator = self.config.separator.as_str();
+            let show_separator = !separator.trim().is_empty();
             for (i, el) in elements.into_iter().enumerate() {
                 row = row.push(el);
-                if i != last && !separator.is_empty() {
+                if i != last && show_separator {
                     row = row.push(widget::text(separator.to_string()));
                 }
             }
@@ -609,53 +654,71 @@ impl cosmic::Application for Window {
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
 
-        // Colours for the accent swatches: the theme's accent when a segment is
-        // accented, a neutral when it is not. Showing the actual colour is what
-        // makes the control legible — an icon had to be decoded (Phase 3.4).
-        let cosmic = cosmic::theme::active().cosmic().clone();
-        let accent_color = cosmic::iced::Color::from(cosmic.accent.base);
-        let neutral_color = cosmic::iced::Color::from(cosmic.palette.neutral_5);
-
-        // Phase 3.4: one draggable row per segment, in display order, each with
-        // a colour swatch and an enable toggle. Dragging a row to reorder it is
-        // the whole ordering UI — the previous up/down arrows made the two
-        // middle rows look different from the outer two for no good reason.
+        // Phase 3.4: one draggable row per segment, in display order. Each row
+        // is outlined, carries a drag handle, an "Accent" checkbox, and a
+        // visibility toggle.
         //
-        // The row is given `Length::Fill` width on purpose: `ReorderableFlexRow`
-        // wraps when `x + width > wrap_width`, so a full-width child wraps onto
-        // its own line every time. That is what turns the widget's wrapping row
-        // into a single vertical column.
+        // The outline matters: without it the four rows read as one
+        // undifferentiated field, and nothing signals that they are separate
+        // items that can be dragged.
+        //
+        // The accent control is a *labelled checkbox*, not a colour swatch.
+        // The previous swatch was confusing because the visibility toggler's
+        // "on" state is itself the theme accent colour (see the Toggler style
+        // in libcosmic), so two controls showed the same colour for different
+        // reasons. A checkbox with a word next to it cannot be misread.
+        //
+        // Each row is `Length::Fill` on purpose: `ReorderableFlexRow` wraps when
+        // `x + width > wrap_width`, so a full-width child wraps onto its own
+        // line every time. That is what turns the widget's wrapping row into a
+        // single vertical column.
         let mut rows = widget::reorderable_flex_row::reorderable_flex_row(Message::ReorderSegments)
             .spacing(spacing.space_xxs);
 
         for seg in &self.config.segments {
             let segment = seg.segment;
 
-            let swatch = widget::color_picker::color_button(
-                Some(Message::ToggleSegmentAccent(segment)),
-                Some(if seg.accent {
-                    accent_color
-                } else {
-                    neutral_color
-                }),
-                Length::Fixed(24.0),
-            )
-            .width(Length::Fixed(48.0))
-            .height(Length::Fixed(24.0));
-
             let row = widget::Row::new()
+                .push(
+                    // Bundled grip glyph. No installed theme has one that both
+                    // Adwaita and COSMIC provide, so relying on a named icon
+                    // would risk a missing-icon box. `include_bytes!` compiles
+                    // it in, so nothing needs shipping at runtime.
+                    //
+                    // `symbolic` is set on the Handle directly: at this libcosmic
+                    // rev there is no `.symbolic()` builder (minimon has one,
+                    // being on a newer rev).
+                    {
+                        let mut handle = widget::icon::from_svg_bytes(GRIP_ICON);
+                        handle.symbolic = true;
+                        handle.icon().size(16)
+                    },
+                )
                 .push(
                     widget::text(seg.display_label().to_string())
                         .width(Length::Fill)
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
                 )
-                .push(swatch)
+                .push(
+                    widget::checkbox(seg.accent)
+                        .label("Accent")
+                        .on_toggle(move |_| Message::ToggleSegmentAccent(segment)),
+                )
                 .push(
                     widget::toggler(seg.enabled)
                         .on_toggle(move |_| Message::ToggleSegment(segment)),
                 )
                 .align_y(Alignment::Center)
+                .spacing(spacing.space_xs)
                 // Full width, so the widget wraps this row onto its own line.
+                .width(Length::Fill);
+
+            // Outline each row so the items are visibly distinct and obviously
+            // draggable. Uses the theme's divider colour at hairline width, and
+            // thickens it only under high contrast, so it stays subtle.
+            let row = widget::container(row)
+                .class(cosmic::theme::Container::custom(item_outline))
+                .padding([spacing.space_xxs, spacing.space_xs])
                 .width(Length::Fill);
 
             rows = rows.push(segment, row);
@@ -1568,6 +1631,29 @@ mod tests {
         };
         assert_eq!(info.format_vpn("—"), "—");
         assert_eq!(info.format_vpn(""), "");
+    }
+
+    #[test]
+    fn validate_clears_the_old_separator_default() {
+        // A config written before the default changed persists " | ". It was
+        // never a deliberate choice, so it should be cleared to the new
+        // default rather than masking it.
+        let mut config = NetMonitorConfig {
+            separator: " | ".to_string(),
+            ..Default::default()
+        };
+        config.validate();
+        assert_eq!(config.separator, "");
+    }
+
+    #[test]
+    fn validate_respects_a_deliberate_separator() {
+        let mut config = NetMonitorConfig {
+            separator: " · ".to_string(),
+            ..Default::default()
+        };
+        config.validate();
+        assert_eq!(config.separator, " · ");
     }
 
     #[test]

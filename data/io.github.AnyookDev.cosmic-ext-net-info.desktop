@@ -22,9 +22,12 @@ X-CosmicHoverPopup=End
 # into the overflow menu early. For a text applet that ellipsizes (3.3),
 # shrinking is the better behaviour: it stays visible, just narrower.
 #
-# `AppletUnit(N)` means N icon-widths (4 + size*N + 4*(N-1) px); 8 keeps roughly
-# a short IP address readable. Shipped applets use 2, 4, and 8.
-X-OverflowMinSize=8
+# `AppletUnit(N)` means N icon-widths: 4 + size*N + 4*(N-1) px, where `size` is
+# the panel's applet size. That is NOT a small number — on an XS panel (size 32)
+# N=8 reserves 288px, which crowded neighbouring applets. N=2 reserves 72px,
+# which is enough for a short value and far less intrusive. Shipped applets use
+# 2, 4, and 8; the right value depends on the panel size, so keep this low.
+X-OverflowMinSize=2
 X-OverflowPriority=10
 # Ask the panel to also shrink this applet's padding, not just its content.
 X-CosmicShrinkable=true
