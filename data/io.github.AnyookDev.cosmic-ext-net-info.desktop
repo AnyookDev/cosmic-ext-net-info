@@ -10,4 +10,21 @@ StartupNotify=true
 NoDisplay=true
 X-CosmicApplet=true
 X-CosmicHoverPopup=End
+# Overflow behaviour (Phase 3.6).
+#
+# cosmic-panel decides how an applet yields space by which keys are present
+# (verified in cosmic-panel-bin/src/space/layout.rs:1197-1210):
+#   - `X-OverflowMinSize` present  -> the applet is *shrunk* down to this size.
+#   - only `X-OverflowPriority`    -> the applet is *moved* into the panel's
+#                                     overflow popup once space runs out.
+#
+# Previously this file set only `X-OverflowPriority=10`, so the applet vanished
+# into the overflow menu early. For a text applet that ellipsizes (3.3),
+# shrinking is the better behaviour: it stays visible, just narrower.
+#
+# `AppletUnit(N)` means N icon-widths (4 + size*N + 4*(N-1) px); 8 keeps roughly
+# a short IP address readable. Shipped applets use 2, 4, and 8.
+X-OverflowMinSize=8
 X-OverflowPriority=10
+# Ask the panel to also shrink this applet's padding, not just its content.
+X-CosmicShrinkable=true

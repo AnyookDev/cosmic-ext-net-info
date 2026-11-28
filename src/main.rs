@@ -206,6 +206,51 @@ impl NetMonitorConfig {
         let to = to as usize;
         self.segments.swap(from, to);
     }
+
+    /// Apply a named preset (Phase 3.7). Presets are the common configurations
+    /// in one click; the per-segment controls remain for anything else.
+    pub fn apply_preset(&mut self, preset: Preset) {
+        for seg in self.segments.iter_mut() {
+            match preset {
+                Preset::PublicIpOnly => {
+                    seg.enabled = seg.segment == Segment::PublicIp;
+                }
+                Preset::NetworkAndVpn => {
+                    seg.enabled = matches!(seg.segment, Segment::Network | Segment::Vpn);
+                }
+                Preset::Everything => {
+                    seg.enabled = true;
+                }
+            }
+        }
+    }
+}
+
+/// One-click configurations for the panel contents (Phase 3.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Just the public IP — the long-standing default.
+    PublicIpOnly,
+    /// Connection name and tunnel state, no addresses.
+    NetworkAndVpn,
+    /// All four elements.
+    Everything,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [
+        Preset::PublicIpOnly,
+        Preset::NetworkAndVpn,
+        Preset::Everything,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::PublicIpOnly => "Public IP only",
+            Preset::NetworkAndVpn => "Network + VPN",
+            Preset::Everything => "Everything",
+        }
+    }
 }
 
 // Security: strict validation for values that reach argv or a filesystem path.
@@ -408,6 +453,8 @@ pub enum Message {
     ToggleSegmentAccent(Segment),
     /// Move one segment earlier (`-1`) or later (`+1`) in the panel order.
     MoveSegment(Segment, isize),
+    /// Apply a one-click preset (Phase 3.7).
+    ApplyPreset(Preset),
     ToggleAdvancedSection,
     UpdateConfig(NetMonitorConfig),
     RefreshNetwork,
@@ -589,6 +636,16 @@ impl cosmic::Application for Window {
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
 
+        // Phase 3.7: presets for the common configurations, so the usual cases
+        // are one click. The per-segment controls below cover everything else.
+        let mut preset_row = widget::Row::new().spacing(spacing.space_xxs);
+        for preset in Preset::ALL {
+            preset_row = preset_row.push(
+                widget::button::standard(preset.label()).on_press(Message::ApplyPreset(preset)),
+            );
+        }
+        let preset_section = settings::section().title("Presets").add(preset_row);
+
         // Phase 3.4: one row per segment, in display order, each with an
         // enable toggle, an accent toggle, and move up/down controls. This is
         // what lets the user order all four elements freely — the previous
@@ -616,7 +673,9 @@ impl cosmic::Application for Window {
 
             let item = widget::Row::new()
                 .push(
-                    widget::text(segment.label())
+                    // Show the label as it will appear in the panel, so a
+                    // renamed segment is recognisable here too (3.5).
+                    widget::text(seg.display_label().to_string())
                         .width(Length::Fill)
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
                 )
@@ -676,6 +735,7 @@ impl cosmic::Application for Window {
         .padding([spacing.space_s, 0]);
 
         let content = widget::Column::new()
+            .push(preset_section)
             .push(segment_section)
             .push(advanced_section)
             .spacing(spacing.space_m)
@@ -803,6 +863,10 @@ impl cosmic::Application for Window {
             }
             Message::MoveSegment(segment, delta) => {
                 self.config.move_segment(segment, delta);
+                self.save_config();
+            }
+            Message::ApplyPreset(preset) => {
+                self.config.apply_preset(preset);
                 self.save_config();
             }
             Message::ToggleAdvancedSection => {
@@ -1534,6 +1598,44 @@ mod tests {
         };
         assert_eq!(info.format_vpn("—"), "—");
         assert_eq!(info.format_vpn(""), "");
+    }
+
+    // ---- presets (Phase 3.7) ----------------------------------------------
+
+    #[test]
+    fn preset_public_ip_only() {
+        let mut config = NetMonitorConfig::default();
+        for s in config.segments.iter_mut() {
+            s.enabled = true;
+        }
+        config.apply_preset(Preset::PublicIpOnly);
+        let on: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
+        assert_eq!(on, vec![Segment::PublicIp]);
+    }
+
+    #[test]
+    fn preset_network_and_vpn() {
+        let mut config = NetMonitorConfig::default();
+        config.apply_preset(Preset::NetworkAndVpn);
+        let on: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
+        assert_eq!(on, vec![Segment::Network, Segment::Vpn]);
+    }
+
+    #[test]
+    fn preset_everything_enables_all_four() {
+        let mut config = NetMonitorConfig::default();
+        config.apply_preset(Preset::Everything);
+        assert_eq!(config.enabled_segments().count(), 4);
+    }
+
+    #[test]
+    fn preset_does_not_change_order() {
+        let mut config = NetMonitorConfig::default();
+        config.move_segment(Segment::Vpn, -1); // custom order
+        let before: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        config.apply_preset(Preset::Everything);
+        let after: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(before, after);
     }
 
     #[test]
