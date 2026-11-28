@@ -592,7 +592,21 @@ impl cosmic::Application for Window {
         }
 
         let content: Element<'_, Message> = if elements.is_empty() {
-            widget::text("⋯").into()
+            // Nothing enabled. Previously this was a bare "⋯", which was too
+            // small to reliably click — disabling every item left the applet
+            // unconfigurable, with no way back through the UI.
+            //
+            // Show the applet's own icon at the panel's normal applet size
+            // instead: it is the icon the panel picker shows, so it is
+            // recognisable, and at this size it is comfortably clickable. The
+            // name is available in the tooltip.
+            let (w, h) = self.core.applet.suggested_size(true);
+            widget::icon::from_name(Self::APP_ID)
+                .size(w.max(16))
+                .icon()
+                .width(Length::Fixed(f32::from(w.max(16))))
+                .height(Length::Fixed(f32::from(h.max(16))))
+                .into()
         } else if elements.len() == 1 {
             elements.remove(0)
         } else {
@@ -949,7 +963,15 @@ impl cosmic::Application for Window {
             Message::UpdateVpnActive(active) => {
                 self.vpn_active = active;
             }
-            Message::UpdateConfig(config) => {
+            Message::UpdateConfig(mut config) => {
+                // Validate here too, not just in `init`. `watch_config` emits
+                // immediately on subscribe, so a config loaded and validated at
+                // startup was being replaced a moment later by the raw on-disk
+                // value — silently undoing every repair `validate` makes (the
+                // separator migration, duplicate/missing segment repair, and so
+                // on). Validating on every update is what makes those repairs
+                // actually stick.
+                config.validate();
                 self.config = config;
             }
         }
