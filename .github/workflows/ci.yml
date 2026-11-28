@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Build, test, lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # libcosmic and the Wayland/font stack need development headers to build.
+      # Mirrors the prerequisite list in the README.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev \
+            libfontconfig-dev libfreetype-dev \
+            libegl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # --locked proves Cargo.lock is committed and consistent with Cargo.toml.
+      # This is the check that would have caught the lockfile being untracked.
+      - name: Check lockfile is committed and up to date
+        run: cargo build --locked
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked
+
+      # The unit tests cover the pure parsers and formatters — no GUI, no
+      # network, no sandbox needed (ROADMAP §10).
+      - name: Tests
+        run: cargo test --locked
