@@ -10,24 +10,20 @@ StartupNotify=true
 NoDisplay=true
 X-CosmicApplet=true
 X-CosmicHoverPopup=End
-# Overflow behaviour (Phase 3.6).
+# Overflow behaviour.
 #
 # cosmic-panel decides how an applet yields space by which keys are present
-# (verified in cosmic-panel-bin/src/space/layout.rs:1197-1210):
-#   - `X-OverflowMinSize` present  -> the applet is *shrunk* down to this size.
-#   - only `X-OverflowPriority`    -> the applet is *moved* into the panel's
-#                                     overflow popup once space runs out.
+# (cosmic-panel-bin/src/space/layout.rs:1196-1210):
+#   - `X-OverflowMinSize` present -> the applet is SHRUNK in place to that size.
+#   - only `X-OverflowPriority`   -> the applet is MOVED into the panel's
+#                                    overflow popup once space runs out.
 #
-# Previously this file set only `X-OverflowPriority=10`, so the applet vanished
-# into the overflow menu early. For a text applet that ellipsizes (3.3),
-# shrinking is the better behaviour: it stays visible, just narrower.
+# Phase 3.6 added `X-OverflowMinSize` + `X-CosmicShrinkable` on the reasoning
+# that shrinking suits a text applet. That was wrong in practice: a shrunk
+# applet keeps its natural content width inside a smaller slot, so it overlaps
+# and crowds its neighbours. Moving does not have that problem. Reverted to
+# the pre-Phase-3 behaviour, which is what the applet shipped with and works.
 #
-# `AppletUnit(N)` means N icon-widths: 4 + size*N + 4*(N-1) px, where `size` is
-# the panel's applet size. That is NOT a small number — on an XS panel (size 32)
-# N=8 reserves 288px, which crowded neighbouring applets. N=2 reserves 72px,
-# which is enough for a short value and far less intrusive. Shipped applets use
-# 2, 4, and 8; the right value depends on the panel size, so keep this low.
-X-OverflowMinSize=2
+# Do not re-add `X-OverflowMinSize` without re-testing under real panel
+# pressure: the crowding is not visible until the panel is actually full.
 X-OverflowPriority=10
-# Ask the panel to also shrink this applet's padding, not just its content.
-X-CosmicShrinkable=true
