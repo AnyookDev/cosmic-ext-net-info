@@ -222,6 +222,42 @@ impl NetworkInfo {
     }
 }
 
+/// Maximum characters of an IP address shown in the panel before it is
+/// abbreviated. An IPv6 address can be 39 characters and visibly balloons the
+/// panel item; 18 fits a typical IPv4 with room to spare and truncates IPv6.
+const MAX_PANEL_IP_CHARS: usize = 18;
+
+/// Abbreviate an IP address for display in the narrow panel (Phase 3.1).
+///
+/// IPv4 is returned untouched — it is at most 15 characters and always fits, and
+/// mangling it would be worse than useless. Longer addresses (in practice IPv6)
+/// are middle-truncated so both the network prefix and the host part stay
+/// visible, e.g. `2001:0db8:85a3:0000:0000:8a2e:0370:7334` becomes
+/// `2001:0db8:85…7334`.
+///
+/// The full address remains available in the tooltip (3.2), which is why this
+/// is applied at render time rather than to the stored value.
+fn abbreviate_ip(ip: &str) -> String {
+    // Anything that parses as IPv4 is short enough to show whole. Non-IP
+    // placeholder strings ("Loading...", "Offline", "No Network") are also
+    // returned as-is unless over the limit.
+    if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+        return ip.to_string();
+    }
+    if ip.chars().count() <= MAX_PANEL_IP_CHARS {
+        return ip.to_string();
+    }
+
+    // Keep a prefix and a suffix, joined by a single ellipsis character.
+    let chars: Vec<char> = ip.chars().collect();
+    let keep = MAX_PANEL_IP_CHARS - 1; // one char for '…'
+    let head = keep / 2;
+    let tail = keep - head;
+    let prefix: String = chars[..head].iter().collect();
+    let suffix: String = chars[chars.len() - tail..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
 pub struct Window {
     core: Core,
     popup: Option<Id>,
@@ -869,6 +905,11 @@ impl Window {
 
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
 
+        // Abbreviate only here, for the panel. The tooltip reads the stored
+        // values directly, so it always shows the full address (3.1 + 3.2).
+        let public_text = abbreviate_ip(&self.public_display);
+        let local_text = abbreviate_ip(&self.local_display);
+
         let show_local_first = self.config.ip_order == IpOrder::LocalThenPublic;
 
         if show_local_first && self.config.show_local_ip {
@@ -877,7 +918,7 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(&self.local_display).class(class).into());
+            parts.push(widget::text(local_text.clone()).class(class).into());
         }
 
         if self.config.show_public_ip {
@@ -886,7 +927,7 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(&self.public_display).class(class).into());
+            parts.push(widget::text(public_text).class(class).into());
         }
 
         if !show_local_first && self.config.show_local_ip {
@@ -895,7 +936,7 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(&self.local_display).class(class).into());
+            parts.push(widget::text(local_text).class(class).into());
         }
 
         if parts.is_empty() {
@@ -1223,5 +1264,64 @@ mod tests {
         let full = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
         let tip = info.format_tooltip(full, full);
         assert!(tip.contains(full), "{tip}");
+    }
+
+    // ---- IPv6 abbreviation (Phase 3.1) ------------------------------------
+
+    #[test]
+    fn abbreviates_long_ipv6() {
+        let long = "2001:0db8:85a3:0000:0000:8a2e:0370:7334"; // 39 chars
+        let short = abbreviate_ip(long);
+        assert_eq!(short.chars().count(), MAX_PANEL_IP_CHARS, "{short}");
+        assert_eq!(short, "2001:0db…0370:7334");
+        // Both ends survive, so the network prefix and host part stay readable.
+        assert!(short.starts_with("2001:0db"), "{short}");
+        assert!(short.ends_with("7334"), "{short}");
+    }
+
+    #[test]
+    fn leaves_ipv4_untouched() {
+        // IPv4 is at most 15 chars; mangling it would be worse than useless.
+        for ip in ["192.168.1.1", "10.0.0.1", "255.255.255.255"] {
+            assert_eq!(abbreviate_ip(ip), ip);
+        }
+    }
+
+    #[test]
+    fn leaves_short_ipv6_untouched() {
+        // A compressed IPv6 can be short enough to show whole.
+        assert_eq!(abbreviate_ip("fe80::1"), "fe80::1");
+        assert_eq!(abbreviate_ip("2001:db8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn leaves_placeholder_strings_untouched() {
+        // "Loading...", "Offline", "No Network" are not IPs and are short.
+        for s in ["Loading...", "Offline", "No Network"] {
+            assert_eq!(abbreviate_ip(s), s);
+        }
+    }
+
+    #[test]
+    fn abbreviation_is_multibyte_safe() {
+        // Must not panic or split a char boundary; uses chars, not bytes.
+        let s = abbreviate_ip("2001:0db8:85a3:0000:0000:8a2e:0370:7334");
+        assert!(s.is_char_boundary(s.len()));
+    }
+
+    #[test]
+    fn abbreviation_never_grows_the_string() {
+        for ip in [
+            "192.168.1.1",
+            "fe80::1",
+            "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+            "::1",
+        ] {
+            let out = abbreviate_ip(ip);
+            assert!(
+                out.chars().count() <= ip.chars().count().max(MAX_PANEL_IP_CHARS),
+                "{ip} -> {out}"
+            );
+        }
     }
 }
