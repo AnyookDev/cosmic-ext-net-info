@@ -73,6 +73,11 @@ pub struct SegmentConfig {
     pub segment: Segment,
     pub enabled: bool,
     pub accent: bool,
+    /// Overrides `Segment::label()` when non-empty. Lets a user rename an
+    /// element (e.g. show "Tunnel" instead of "VPN"). Empty means "use the
+    /// default label", which keeps the common case zero-config.
+    #[serde(default)]
+    pub label: String,
 }
 
 impl SegmentConfig {
@@ -83,6 +88,16 @@ impl SegmentConfig {
             segment,
             enabled: segment.default_enabled(),
             accent: segment.default_accent(),
+            label: String::new(),
+        }
+    }
+
+    /// The label to display for this segment, falling back to the built-in one.
+    pub fn display_label(&self) -> &str {
+        if self.label.is_empty() {
+            self.segment.label()
+        } else {
+            &self.label
         }
     }
 }
@@ -94,12 +109,36 @@ impl SegmentConfig {
 /// are entirely different, and the loader starts fresh at v3. Since the shipped
 /// defaults were also the previous defaults, this only affects someone who had
 /// customised, and they can re-apply their choices once.
-#[derive(Debug, Clone, CosmicConfigEntry, PartialEq)]
+#[derive(Debug, Clone, CosmicConfigEntry, PartialEq, Serialize, Deserialize)]
 #[version = 3]
 pub struct NetMonitorConfig {
     /// Segments in display order. `validate` guarantees this holds each of the
     /// four segments exactly once.
     pub segments: Vec<SegmentConfig>,
+
+    /// Text placed between adjacent panel items (Phase 3.5).
+    #[serde(default = "default_separator")]
+    pub separator: String,
+
+    /// Shown for the network element when there is no connection.
+    #[serde(default = "default_offline_text")]
+    pub offline_text: String,
+
+    /// Shown for the VPN element when no tunnel is up.
+    #[serde(default = "default_vpn_idle_text")]
+    pub vpn_idle_text: String,
+}
+
+fn default_separator() -> String {
+    " | ".to_string()
+}
+
+fn default_offline_text() -> String {
+    "Offline".to_string()
+}
+
+fn default_vpn_idle_text() -> String {
+    "•".to_string()
 }
 
 impl Default for NetMonitorConfig {
@@ -110,6 +149,9 @@ impl Default for NetMonitorConfig {
                 .copied()
                 .map(SegmentConfig::new)
                 .collect(),
+            separator: default_separator(),
+            offline_text: default_offline_text(),
+            vpn_idle_text: default_vpn_idle_text(),
         }
     }
 }
@@ -239,9 +281,9 @@ impl NetworkInfo {
         lines.join("\n")
     }
 
-    pub fn format_networks(&self) -> String {
+    pub fn format_networks(&self, offline_text: &str) -> String {
         if self.is_offline() {
-            return "Offline".to_string();
+            return offline_text.to_string();
         }
 
         let total_connections = self.wifi_networks.len() + self.ethernet_interfaces.len();
@@ -274,16 +316,20 @@ impl NetworkInfo {
             .join(" ");
 
         match (wifi_part.is_empty(), eth_part.is_empty()) {
-            (true, true) => "Offline".to_string(),
+            (true, true) => offline_text.to_string(),
             (true, false) => eth_part,
             (false, true) => wifi_part,
-            (false, false) => format!("{}  {}", wifi_part, eth_part),
+            // Single space between WiFi and Ethernet within the network element.
+            // (The ROADMAP noted this used to be two spaces here and three in
+            // the widgets; 3.4 collapsed the widget copies, so this is now the
+            // only inner separator.)
+            (false, false) => format!("{wifi_part} {eth_part}"),
         }
     }
 
-    pub fn format_vpn(&self) -> String {
+    pub fn format_vpn(&self, idle_text: &str) -> String {
         if self.vpn_tunnels.is_empty() {
-            "•".to_string()
+            idle_text.to_string()
         } else {
             self.vpn_tunnels.join(" ")
         }
@@ -499,7 +545,7 @@ impl cosmic::Application for Window {
             for (i, el) in elements.into_iter().enumerate() {
                 row = row.push(el);
                 if i != last {
-                    row = row.push(widget::text(" | "));
+                    row = row.push(widget::text(self.config.separator.clone()));
                 }
             }
             row.into()
@@ -910,8 +956,8 @@ impl Window {
         // IP segments are abbreviated for the panel; the tooltip shows the full
         // values (3.1 + 3.2).
         let text = match seg.segment {
-            Segment::Network => self.network_info.format_networks(),
-            Segment::Vpn => self.network_info.format_vpn(),
+            Segment::Network => self.network_info.format_networks(&self.config.offline_text),
+            Segment::Vpn => self.network_info.format_vpn(&self.config.vpn_idle_text),
             Segment::PublicIp => abbreviate_ip(&self.public_display),
             Segment::LocalIp => abbreviate_ip(&self.local_display),
         };
@@ -1151,8 +1197,8 @@ mod tests {
             default_interface: None,
         };
         assert!(info.is_offline());
-        assert_eq!(info.format_networks(), "Offline");
-        assert_eq!(info.format_vpn(), "•");
+        assert_eq!(info.format_networks("Offline"), "Offline");
+        assert_eq!(info.format_vpn("•"), "•");
     }
 
     #[test]
@@ -1165,7 +1211,7 @@ mod tests {
             default_interface: Some("Wired connection 1".to_string()),
         };
         assert!(!info.is_offline());
-        assert_eq!(info.format_networks(), "Wired connection 1");
+        assert_eq!(info.format_networks("Offline"), "Wired connection 1");
     }
 
     #[test]
@@ -1177,7 +1223,7 @@ mod tests {
             default_interface: Some("Home".to_string()),
         };
         // Two connections -> the default one is marked with `*`.
-        assert_eq!(info.format_networks(), "Home*  Wired connection 1");
+        assert_eq!(info.format_networks("Offline"), "Home* Wired connection 1");
     }
 
     #[test]
@@ -1188,7 +1234,7 @@ mod tests {
             vpn_tunnels: vec!["wg0".to_string(), "tun0".to_string()],
             default_interface: None,
         };
-        assert_eq!(info.format_vpn(), "wg0 tun0");
+        assert_eq!(info.format_vpn("•"), "wg0 tun0");
     }
 
     // ---- tooltip (Phase 3.2) ----------------------------------------------
@@ -1359,6 +1405,7 @@ mod tests {
     fn moving_an_absent_segment_is_a_no_op() {
         let mut config = NetMonitorConfig {
             segments: vec![SegmentConfig::new(Segment::PublicIp)],
+            ..Default::default()
         };
         config.validate(); // repairs to all four
         config.move_segment(Segment::Vpn, -1);
@@ -1367,7 +1414,10 @@ mod tests {
 
     #[test]
     fn validate_repairs_an_empty_list() {
-        let mut config = NetMonitorConfig { segments: vec![] };
+        let mut config = NetMonitorConfig {
+            segments: vec![],
+            ..Default::default()
+        };
         config.validate();
         let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
         assert_eq!(order, Segment::ALL.to_vec());
@@ -1381,13 +1431,16 @@ mod tests {
                     segment: Segment::Vpn,
                     enabled: true,
                     accent: true,
+                    label: String::new(),
                 },
                 SegmentConfig {
                     segment: Segment::Vpn,
                     enabled: false,
                     accent: false,
+                    label: String::new(),
                 },
             ],
+            ..Default::default()
         };
         config.validate();
         let vpns: Vec<&SegmentConfig> = config
@@ -1411,13 +1464,16 @@ mod tests {
                     segment: Segment::LocalIp,
                     enabled: true,
                     accent: true,
+                    label: String::new(),
                 },
                 SegmentConfig {
                     segment: Segment::Network,
                     enabled: true,
                     accent: false,
+                    label: String::new(),
                 },
             ],
+            ..Default::default()
         };
         config.validate();
         // The two the user had keep their relative order and their settings.
@@ -1445,5 +1501,48 @@ mod tests {
                 Segment::PublicIp
             ]
         );
+    }
+
+    // ---- configurable text (Phase 3.5) ------------------------------------
+
+    #[test]
+    fn default_text_matches_previous_hardcoded_values() {
+        let config = NetMonitorConfig::default();
+        assert_eq!(config.separator, " | ");
+        assert_eq!(config.offline_text, "Offline");
+        assert_eq!(config.vpn_idle_text, "•");
+    }
+
+    #[test]
+    fn offline_text_is_configurable() {
+        let info = NetworkInfo {
+            wifi_networks: vec![],
+            ethernet_interfaces: vec![],
+            vpn_tunnels: vec![],
+            default_interface: None,
+        };
+        assert_eq!(info.format_networks("Sin conexión"), "Sin conexión");
+    }
+
+    #[test]
+    fn vpn_idle_text_is_configurable() {
+        let info = NetworkInfo {
+            wifi_networks: vec![],
+            ethernet_interfaces: vec![],
+            vpn_tunnels: vec![],
+            default_interface: None,
+        };
+        assert_eq!(info.format_vpn("—"), "—");
+        assert_eq!(info.format_vpn(""), "");
+    }
+
+    #[test]
+    fn segment_label_override_falls_back_when_empty() {
+        let mut seg = SegmentConfig::new(Segment::Vpn);
+        // Empty means "use the built-in label".
+        assert_eq!(seg.display_label(), "VPN");
+        // A non-empty override wins.
+        seg.label = "Tunnel".to_string();
+        assert_eq!(seg.display_label(), "Tunnel");
     }
 }
