@@ -1,6 +1,8 @@
 /target/
 **/*.rs.bk
-Cargo.lock
+
+# Cargo.lock is committed deliberately: this is an application binary, not a
+# library, so the lockfile must be tracked for reproducible builds (Phase 2.2).
 
 # Personal working notes — not for publication
 ROADMAP.md

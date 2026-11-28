@@ -10,10 +10,11 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use tokio::time;
 
+mod net;
+
 const APP_ID: &str = "io.github.AnyookDev.cosmic-ext-net-info";
 const NETWORK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const PUBLIC_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const CMD_TIMEOUT: Duration = Duration::from_secs(2);
 /// A public-IP fetch that has not reported back within this window is treated
 /// as lost. Two sequential 5s HTTP timeouts plus process overhead fit
 /// comfortably; anything longer means the task was dropped. See `ip_fetch_in_flight`.
@@ -118,100 +119,6 @@ fn validate_device_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-}
-
-/// A parsed entry from `ip link show`: the interface name and its `<FLAGS>` list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct IpLinkEntry {
-    name: String,
-    flags: Vec<String>,
-}
-
-impl IpLinkEntry {
-    fn has_flag(&self, flag: &str) -> bool {
-        self.flags.iter().any(|f| f == flag)
-    }
-
-    /// Whether the interface is operationally usable.
-    ///
-    /// NOT `line.contains("UP")`: a disconnected NIC renders as
-    /// `<NO-CARRIER,BROADCAST,MULTICAST,UP> ... state DOWN` — the raw line
-    /// contains the substring `UP` (in `UP` and in `LOWER_UP`) yet the link is
-    /// down, so the old check reported unplugged interfaces as active tunnels.
-    ///
-    /// NOT `state UP` either: a live WireGuard interface reports `state UNKNOWN`,
-    /// so keying on `state` would break VPN detection — the applet's whole point.
-    ///
-    /// The carrier signal is `NO-CARRIER` (equivalently, absence of `LOWER_UP`).
-    /// `UP` means administratively up; `LOWER_UP` means the link layer is up.
-    /// Require `UP` and the absence of `NO-CARRIER`, which fails *open*: if a
-    /// future kernel stops emitting one of these flags, a live tunnel still shows
-    /// rather than silently vanishing from the panel.
-    fn is_up(&self) -> bool {
-        self.has_flag("UP") && !self.has_flag("NO-CARRIER")
-    }
-
-    /// Container/bridge/loopback interfaces that are never a user-facing
-    /// connection or VPN tunnel.
-    fn is_virtual(&self) -> bool {
-        self.name.starts_with("docker")
-            || self.name.starts_with("veth")
-            || self.name.starts_with("br-")
-            || self.name.starts_with("virbr")
-            || self.name.starts_with("vnet")
-            || self.name.starts_with("lo")
-    }
-
-    /// Interface-name prefixes that indicate a VPN tunnel. Phase 4 must keep this
-    /// vendor-neutral (a tunnel can be `tun*`/`tap*` for OpenVPN and others).
-    fn is_tunnel_name(&self) -> bool {
-        self.name.starts_with("wg") || self.name.starts_with("tun") || self.name.starts_with("tap")
-    }
-}
-
-/// Parse `ip link show` output into entries. Pure, so it is unit-testable —
-/// every Phase 0 bug was a pure-function bug a test would have caught (§10).
-///
-/// Only the header lines carry the name and flags; detail lines (indented) are
-/// skipped. Example header:
-/// `2: enp1s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 ... state UP ...`
-fn parse_ip_link(stdout: &str) -> Vec<IpLinkEntry> {
-    let mut entries = Vec::new();
-
-    for line in stdout.lines() {
-        // Detail lines are indented; headers start at column 0.
-        if line.starts_with(char::is_whitespace) {
-            continue;
-        }
-
-        // Split "N: NAME: <FLAGS> ..." — the name is between the first two colons.
-        let Some(first_colon) = line.find(':') else { continue };
-        let rest = line[first_colon + 1..].trim_start();
-        let Some(second_colon) = rest.find(':') else { continue };
-        let name = rest[..second_colon].trim();
-
-        // Interface names are kernel-controlled and argv/path-safe, but the
-        // parser is the sink for that assumption, so verify it here.
-        if !validate_device_name(name) {
-            continue;
-        }
-
-        let Some(flags_start) = rest[second_colon + 1..].find('<') else { continue };
-        let after_lt = &rest[second_colon + 1 + flags_start + 1..];
-        let Some(flags_end) = after_lt.find('>') else { continue };
-        let flags: Vec<String> = after_lt[..flags_end]
-            .split(',')
-            .map(|f| f.trim().to_string())
-            .filter(|f| !f.is_empty())
-            .collect();
-
-        entries.push(IpLinkEntry {
-            name: name.to_string(),
-            flags,
-        });
-    }
-
-    entries
 }
 
 #[derive(Debug, Clone)]
@@ -394,9 +301,10 @@ impl cosmic::Application for Window {
             }));
         }
         if want_vpn {
-            initial_tasks.push(cosmic::Task::perform(is_vpn_active(), |active| {
-                cosmic::Action::App(Message::UpdateVpnActive(active))
-            }));
+            initial_tasks.push(cosmic::Task::perform(
+                async { is_vpn_active() },
+                |active| cosmic::Action::App(Message::UpdateVpnActive(active)),
+            ));
         }
 
         (window, cosmic::Task::batch(initial_tasks))
@@ -748,7 +656,7 @@ fn view_window(&self, _id: Id) -> Element<'_, Message> {
                 
                 return cosmic::Task::perform(
                     async move {
-                        let vpn_active = is_vpn_active().await;
+                        let vpn_active = is_vpn_active();
                         (old_ip, ip, vpn_active)
                     },
                     |(old_ip, new_ip, vpn_active)| {
@@ -926,48 +834,12 @@ impl Window {
     }
 }
 
-async fn run_ip_link_show() -> Result<String, Error> {
-    let result = tokio::time::timeout(
-        CMD_TIMEOUT,
-        tokio::process::Command::new("ip")
-            .args(["link", "show"])
-            .kill_on_drop(true)
-            .output()
-    ).await;
-
-    let output = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("Command timed out".into()),
-    };
-
-    if !output.status.success() {
-        return Err("ip link show failed".into());
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Single source of truth for VPN tunnel enumeration (was two diverged copies:
-/// `is_vpn_active` and `get_vpn_tunnels`, whose exclusion lists had already
-/// drifted — one skipped `lo`, the other did not).
-async fn list_vpn_tunnels() -> Vec<String> {
-    let Ok(stdout) = run_ip_link_show().await else {
-        return Vec::new();
-    };
-
-    parse_ip_link(&stdout)
-        .into_iter()
-        .filter(|e| !e.is_virtual() && e.is_tunnel_name() && e.is_up())
-        .map(|e| e.name)
-        .collect()
-}
-
-async fn is_vpn_active() -> bool {
-    !list_vpn_tunnels().await.is_empty()
-}
-
-// FIXED: WiFi names (SSIDs) are NOT validated - they can contain any characters
+/// Gather everything the panel shows about the local network.
+///
+/// Sandbox-native (Phase 2.4): no subprocesses. Interface state comes from sysfs,
+/// the default route from /proc/net/route, addresses from getifaddrs(3), and
+/// connection names/types from NetworkManager over D-Bus. Each source degrades
+/// independently — a missing NetworkManager yields no names rather than an error.
 async fn fetch_network_info() -> NetworkInfo {
     let mut info = NetworkInfo {
         wifi_networks: Vec::new(),
@@ -976,41 +848,53 @@ async fn fetch_network_info() -> NetworkInfo {
         default_interface: None,
     };
 
-    if let Ok(default_dev) = get_default_interface().await {
-        if validate_device_name(&default_dev) {
-            if let Ok(default_conn) = get_connection_name_for_device(&default_dev).await {
-                info.default_interface = Some(default_conn);
-            } else {
-                info.default_interface = Some(default_dev);
-            }
-        }
+    // Live VPN tunnels straight from sysfs (single source of truth, ROADMAP §5.3).
+    info.vpn_tunnels = net::vpn_tunnels();
+
+    // Connection names and types need NetworkManager. `default_interface` is the
+    // *connection* name when known (e.g. `Wired connection 1`), else the device.
+    let default_dev = net::default_interface();
+    let bus = net::system_bus().await;
+    let connections = match &bus {
+        Some(bus) => net::active_connections(bus).await,
+        None => Vec::new(),
+    };
+
+    // Resolve the default route's connection name.
+    if let Some(dev) = &default_dev {
+        let name = connections
+            .iter()
+            .find(|c| c.device.as_deref() == Some(dev.as_str()))
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| dev.clone());
+        info.default_interface = Some(name);
     }
 
-    // FIXED: Don't validate WiFi names (SSIDs) - they can have spaces, unicode, special chars
-    if let Ok(wifi) = get_wifi_connection().await {
-        if !wifi.is_empty() {
-            info.wifi_networks.push(wifi);
-        }
+    // WiFi: prefer the live SSID, fall back to the connection name. SSIDs are
+    // display-only and may contain any characters.
+    for conn in connections.iter().filter(|c| c.is_wifi()) {
+        let ssid = match (&bus, conn.device.as_deref()) {
+            (Some(bus), Some(dev)) => net::wifi_ssid(bus, dev).await,
+            _ => None,
+        };
+        info.wifi_networks.push(ssid.unwrap_or_else(|| conn.name.clone()));
     }
 
-    // FIXED (0.2): these are nmcli *connection names*, not device names. The stock
-    // NetworkManager wired connection is literally `Wired connection 1`, whose space
-    // failed the device-name validator and silently dropped it from the panel.
-    // Connection names are display-only — never argv, never a path — so they take
-    // no validation at all (ROADMAP §3: "nothing at all for display-only names").
-    if let Ok(eths) = get_ethernet_interfaces().await {
-        info.ethernet_interfaces = eths;
-    }
-
-    // These are real interface names from `ip link`, already validated by the
-    // parser; re-checking at the sink is cheap and follows validate-at-the-sink.
-    if let Ok(vpns) = get_vpn_tunnels().await {
-        info.vpn_tunnels = vpns.into_iter()
-            .filter(|v| validate_device_name(v))
-            .collect();
-    }
+    // Ethernet: connection names, display-only, so no validation (Phase 0.2).
+    info.ethernet_interfaces = connections
+        .iter()
+        .filter(|c| c.is_ethernet())
+        .map(|c| c.name.clone())
+        .collect();
 
     info
+}
+
+/// The local IP of the default-route interface, from getifaddrs(3).
+fn get_default_interface_ip() -> Result<String, Error> {
+    let iface = net::default_interface().ok_or("No default interface found")?;
+    let ip = net::interface_ip(&iface).ok_or("No address for default interface")?;
+    Ok(ip.to_string())
 }
 
 async fn fetch_public_ip() -> String {
@@ -1026,203 +910,15 @@ async fn fetch_public_ip() -> String {
 }
 
 async fn fetch_local_ip() -> String {
-    match get_default_interface_ip().await {
+    match get_default_interface_ip() {
         Ok(ip) => ip,
         Err(_) => "No Network".to_string(),
     }
 }
 
-async fn get_default_interface() -> Result<String, Error> {
-    let result = tokio::time::timeout(
-        CMD_TIMEOUT,
-        tokio::process::Command::new("ip")
-            .args(["route", "show", "default"])
-            .kill_on_drop(true)
-            .output()
-    ).await;
-    
-    let output = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("Command timed out".into()),
-    };
-    
-    if !output.status.success() {
-        return Err("ip route command failed".into());
-    }
-    
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        for (i, part) in parts.iter().enumerate() {
-            if *part == "dev" && i + 1 < parts.len() {
-                let iface = parts[i + 1].to_string();
-                if validate_device_name(&iface) {
-                    return Ok(iface);
-                } else {
-                    return Err("Invalid interface name".into());
-                }
-            }
-        }
-    }
-    
-    Err("No default interface found".into())
-}
-
-async fn get_connection_name_for_device(device: &str) -> Result<String, Error> {
-    if !validate_device_name(device) {
-        return Err("Invalid device name".into());
-    }
-    
-    let result = tokio::time::timeout(
-        CMD_TIMEOUT,
-        tokio::process::Command::new("nmcli")
-            .args(["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
-            .kill_on_drop(true)
-            .output()
-    ).await;
-    
-    let output = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("Command timed out".into()),
-    };
-    
-    if !output.status.success() {
-        return Err("nmcli failed".into());
-    }
-    
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 2 && parts[1] == device {
-            return Ok(parts[0].to_string());
-        }
-    }
-    
-    Err("No connection found for device".into())
-}
-
-async fn get_wifi_connection() -> Result<String, Error> {
-    let result = tokio::time::timeout(
-        CMD_TIMEOUT,
-        tokio::process::Command::new("nmcli")
-            .args(["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
-            .kill_on_drop(true)
-            .output()
-    ).await;
-    
-    let output = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("Command timed out".into()),
-    };
-    
-    if !output.status.success() {
-        return Err("nmcli connection show failed".into());
-    }
-    
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 3 {
-            let conn_name = parts[0];
-            let conn_type = parts[1];
-            let device = parts[2];
-            
-            if conn_type == "802-11-wireless" || conn_type == "wifi" {
-                if validate_device_name(device) {
-                    if let Ok(ssid) = get_wifi_ssid(device).await {
-                        return Ok(ssid);
-                    }
-                }
-                return Ok(conn_name.to_string());
-            }
-        }
-    }
-    
-    Err("No WiFi connection found".into())
-}
-
-async fn get_wifi_ssid(device: &str) -> Result<String, Error> {
-    if !validate_device_name(device) {
-        return Err("Invalid device name".into());
-    }
-    
-    let result = tokio::time::timeout(
-        CMD_TIMEOUT,
-        tokio::process::Command::new("nmcli")
-            .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi", "list", "ifname", device])
-            .kill_on_drop(true)
-            .output()
-    ).await;
-    
-    let output = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("Command timed out".into()),
-    };
-    
-    if !output.status.success() {
-        return Err("nmcli wifi list failed".into());
-    }
-    
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    
-    for line in stdout.lines() {
-        if line.starts_with("yes:") {
-            let ssid = &line[4..];
-            if !ssid.is_empty() {
-                return Ok(ssid.to_string());
-            }
-        }
-    }
-    
-    Err("No active WiFi SSID found".into())
-}
-
-async fn get_ethernet_interfaces() -> Result<Vec<String>, Error> {
-    let result = tokio::time::timeout(
-        CMD_TIMEOUT,
-        tokio::process::Command::new("nmcli")
-            .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
-            .kill_on_drop(true)
-            .output()
-    ).await;
-    
-    let output = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("Command timed out".into()),
-    };
-    
-    if !output.status.success() {
-        return Err("nmcli connection show failed".into());
-    }
-    
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut connections = Vec::new();
-    
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 2 {
-            let conn_name = parts[0];
-            let conn_type = parts[1];
-            
-            if conn_type == "ethernet" || conn_type == "802-3-ethernet" {
-                connections.push(conn_name.to_string());
-            }
-        }
-    }
-    
-    Ok(connections)
-}
-
-async fn get_vpn_tunnels() -> Result<Vec<String>, Error> {
-    Ok(list_vpn_tunnels().await)
+/// Whether any VPN tunnel is currently up (sysfs, no subprocess).
+fn is_vpn_active() -> bool {
+    !net::vpn_tunnels().is_empty()
 }
 
 async fn fetch_desec_ip() -> Result<String, &'static str> {
@@ -1285,83 +981,6 @@ async fn fetch_mullvad_ip() -> Result<String, &'static str> {
     }
 }
 
-async fn get_default_interface_ip() -> Result<String, Box<dyn std::error::Error>> {
-    let result = tokio::time::timeout(
-        CMD_TIMEOUT,
-        tokio::process::Command::new("ip")
-            .args(["route", "show", "default"])
-            .kill_on_drop(true)
-            .output()
-    ).await;
-    
-    let output = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Err("Command timed out".into()),
-    };
-    
-    if !output.status.success() {
-        return Err("ip route command failed".into());
-    }
-    
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    
-    let parts: Vec<&str> = stdout.split_whitespace().collect();
-    let mut dev_index = None;
-    let mut src_ip = None;
-    
-    for (i, part) in parts.iter().enumerate() {
-        if *part == "dev" && i + 1 < parts.len() {
-            dev_index = Some(i + 1);
-        }
-        if *part == "src" && i + 1 < parts.len() {
-            src_ip = Some(parts[i + 1]);
-        }
-    }
-    
-    if let Some(ip) = src_ip {
-        return Ok(ip.to_string());
-    }
-    
-    if let Some(idx) = dev_index {
-        let interface = parts[idx];
-        
-        if !validate_device_name(interface) {
-            return Err("Invalid interface name".into());
-        }
-        
-        let result = tokio::time::timeout(
-            CMD_TIMEOUT,
-            tokio::process::Command::new("ip")
-                .args(["-4", "addr", "show", interface])
-                .kill_on_drop(true)
-                .output()
-        ).await;
-        
-        let output = match result {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => return Err("Command timed out".into()),
-        };
-        
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        
-        for line in stdout.lines() {
-            if line.trim().starts_with("inet ") {
-                let parts: Vec<&str> = line.trim().split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let ip_with_mask = parts[1];
-                    if let Some(ip) = ip_with_mask.split('/').next() {
-                        return Ok(ip.to_string());
-                    }
-                }
-            }
-        }
-    }
-    
-    Err("Could not determine default interface IP".into())
-}
-
 fn main() -> cosmic::iced::Result {
     cosmic::applet::run::<Window>(())
 }
@@ -1370,114 +989,9 @@ fn main() -> cosmic::iced::Result {
 mod tests {
     use super::*;
 
-    // ---- parse_ip_link ----------------------------------------------------
-    //
-    // Fixtures are real `ip link show` output, captured on Pop!_OS 24.04.
-
-    const LO: &str = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00";
-    const ETH_UP: &str = "2: enp1s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\n    link/ether 52:54:00:d4:3f:4d brd ff:ff:ff:ff:ff:ff";
-    // A physically unplugged NIC: has the UP flag AND LOWER_UP, but NO-CARRIER
-    // and state DOWN. The old `contains("UP")` test called this up.
-    const ETH_NO_CARRIER: &str = "3: enp2s0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc fq_codel state DOWN mode DEFAULT group default qlen 1000\n    link/ether aa:bb:cc:dd:ee:ff brd ff:ff:ff:ff:ff:ff";
-    // WireGuard up: state is UNKNOWN (not UP), which is normal for wg.
-    const WG_UP: &str = "5: wg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n    link/none";
-    // WireGuard down: no UP flag at all.
-    const WG_DOWN: &str = "5: wg0: <POINTOPOINT,NOARP> mtu 1420 qdisc noqueue state DOWN mode DEFAULT group default qlen 1000\n    link/none";
-
-    #[test]
-    fn parses_name_and_flags_from_header_lines() {
-        let entries = parse_ip_link(ETH_UP);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "enp1s0");
-        assert_eq!(
-            entries[0].flags,
-            vec!["BROADCAST", "MULTICAST", "UP", "LOWER_UP"]
-        );
-    }
-
-    #[test]
-    fn ignores_indented_detail_lines() {
-        // The `link/ether ...` line must not be mistaken for an interface.
-        let entries = parse_ip_link(ETH_UP);
-        assert_eq!(entries.len(), 1);
-        assert!(entries.iter().all(|e| e.name == "enp1s0"));
-    }
-
-    #[test]
-    fn parses_multiple_interfaces() {
-        let combined = format!("{}\n{}\n", LO, ETH_UP);
-        let entries = parse_ip_link(&combined);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].name, "lo");
-        assert_eq!(entries[1].name, "enp1s0");
-    }
-
-    #[test]
-    fn empty_input_yields_no_entries() {
-        assert!(parse_ip_link("").is_empty());
-    }
-
-    #[test]
-    fn skips_header_without_flags() {
-        assert!(parse_ip_link("1: weird: no angle brackets here").is_empty());
-    }
-
-    // ---- is_up (the 0.1 regression) ---------------------------------------
-
-    #[test]
-    fn up_interface_with_carrier_is_up() {
-        let e = &parse_ip_link(ETH_UP)[0];
-        assert!(e.is_up());
-    }
-
-    #[test]
-    fn disconnected_interface_is_not_up() {
-        // The headline 0.1 bug: `<...,UP>` with NO-CARRIER / state DOWN must NOT
-        // read as up, or an unplugged NIC shows as an active VPN.
-        let e = &parse_ip_link(ETH_NO_CARRIER)[0];
-        assert!(!e.is_up());
-    }
-
-    #[test]
-    fn wireguard_up_is_up_despite_state_unknown() {
-        // The reason we cannot key on `state UP`: a live wg interface reports
-        // state UNKNOWN. It must still be treated as up.
-        let e = &parse_ip_link(WG_UP)[0];
-        assert!(e.is_up());
-    }
-
-    #[test]
-    fn wireguard_down_is_not_up() {
-        let e = &parse_ip_link(WG_DOWN)[0];
-        assert!(!e.is_up());
-    }
-
-    // ---- virtual / tunnel classification ----------------------------------
-
-    #[test]
-    fn classifies_virtual_interfaces() {
-        for name in ["docker0", "veth1234", "br-abc", "virbr0", "vnet3", "lo"] {
-            let src = format!("9: {name}: <BROADCAST,UP,LOWER_UP> mtu 1500 state UP");
-            let e = &parse_ip_link(&src)[0];
-            assert!(e.is_virtual(), "{name} should be virtual");
-        }
-    }
-
-    #[test]
-    fn classifies_tunnel_names() {
-        for name in ["wg0", "tun0", "tap7"] {
-            let src = format!("9: {name}: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 state UNKNOWN");
-            let e = &parse_ip_link(&src)[0];
-            assert!(e.is_tunnel_name(), "{name} should be a tunnel");
-        }
-    }
-
-    #[test]
-    fn ethernet_is_not_a_tunnel() {
-        let e = &parse_ip_link(ETH_UP)[0];
-        assert!(!e.is_tunnel_name());
-        assert!(!e.is_virtual());
-    }
+    // Parser tests for the sandbox-native sources live in `src/net.rs`, next to
+    // the code they cover. What remains here is the logic that stayed in main:
+    // the device-name validator and the display formatting.
 
     // ---- validate_device_name ---------------------------------------------
 
@@ -1490,9 +1004,9 @@ mod tests {
 
     #[test]
     fn rejects_connection_names_with_spaces() {
-        // 0.2: `Wired connection 1` is an nmcli *connection name* and must NOT be
-        // put through this validator — that is what dropped it from the panel.
-        // Kept here to document why the two purposes need two functions.
+        // Phase 0.2: `Wired connection 1` is an nmcli *connection name* and must
+        // NOT go through this validator — that is what dropped it from the panel.
+        // Kept to document why the two purposes need two functions.
         assert!(!validate_device_name("Wired connection 1"));
     }
 
@@ -1511,49 +1025,19 @@ mod tests {
 
     #[test]
     fn rejects_dotdot_even_though_single_dots_are_allowed() {
-        // `.` is admitted for VLAN names, but `..` must never pass — it is the
-        // only traversal primitive that survives the no-slash rule.
+        // `.` is admitted for VLAN names, but `..` must never pass.
         for name in ["..", "a..b", "wg0..", "..wg0", "..."] {
             assert!(!validate_device_name(name), "{name} must be rejected");
         }
-        // And the legitimate VLAN case still works.
         assert!(validate_device_name("eth0.100"));
     }
 
     #[test]
     fn rejects_non_ascii_alphanumerics() {
-        // ROADMAP §3 rule 3: `is_alphanumeric()` is Unicode-aware and would
-        // accept these; a boundary check must be ASCII-only.
+        // ROADMAP §3 rule 3: a boundary check must be ASCII-only.
         for name in ["café", "²", "wg٠", "ü0"] {
             assert!(!validate_device_name(name), "{name} must be rejected");
         }
-    }
-
-    // ---- end-to-end filtering (mirrors list_vpn_tunnels) ------------------
-
-    fn tunnel_names(stdout: &str) -> Vec<String> {
-        parse_ip_link(stdout)
-            .into_iter()
-            .filter(|e| !e.is_virtual() && e.is_tunnel_name() && e.is_up())
-            .map(|e| e.name)
-            .collect()
-    }
-
-    #[test]
-    fn only_live_tunnels_survive_filtering() {
-        let stdout = format!("{LO}\n{ETH_UP}\n{ETH_NO_CARRIER}\n{WG_UP}\n");
-        assert_eq!(tunnel_names(&stdout), vec!["wg0"]);
-    }
-
-    #[test]
-    fn down_tunnel_is_excluded() {
-        let stdout = format!("{ETH_UP}\n{WG_DOWN}\n");
-        assert!(tunnel_names(&stdout).is_empty());
-    }
-
-    #[test]
-    fn loopback_is_never_a_tunnel() {
-        assert!(tunnel_names(LO).is_empty());
     }
 
     // ---- NetworkInfo formatting -------------------------------------------
@@ -1573,7 +1057,7 @@ mod tests {
 
     #[test]
     fn formats_connection_name_with_spaces() {
-        // Regression for 0.2: a stock wired connection must render, not vanish.
+        // Regression for Phase 0.2: a stock wired connection must render.
         let info = NetworkInfo {
             wifi_networks: vec![],
             ethernet_interfaces: vec!["Wired connection 1".to_string()],
@@ -1582,5 +1066,28 @@ mod tests {
         };
         assert!(!info.is_offline());
         assert_eq!(info.format_networks(), "Wired connection 1");
+    }
+
+    #[test]
+    fn formats_multiple_connections_with_default_marker() {
+        let info = NetworkInfo {
+            wifi_networks: vec!["Home".to_string()],
+            ethernet_interfaces: vec!["Wired connection 1".to_string()],
+            vpn_tunnels: vec![],
+            default_interface: Some("Home".to_string()),
+        };
+        // Two connections -> the default one is marked with `*`.
+        assert_eq!(info.format_networks(), "Home*  Wired connection 1");
+    }
+
+    #[test]
+    fn formats_vpn_tunnels() {
+        let info = NetworkInfo {
+            wifi_networks: vec![],
+            ethernet_interfaces: vec![],
+            vpn_tunnels: vec!["wg0".to_string(), "tun0".to_string()],
+            default_interface: None,
+        };
+        assert_eq!(info.format_vpn(), "wg0 tun0");
     }
 }

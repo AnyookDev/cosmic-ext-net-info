@@ -12,10 +12,16 @@ name = "cosmic-ext-net-info"
 path = "src/main.rs"
 
 [dependencies]
-libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ["applet", "tokio", "wayland"] }
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["applet", "tokio", "wayland"] }
 serde = { version = "1.0", features = ["derive"] }
-tokio = { version = "1.35", features = ["process", "rt", "time"] }
+# `process` was dropped: the applet no longer spawns subprocesses (Phase 2.4).
+tokio = { version = "1.35", features = ["rt", "time"] }
 reqwest = { version = "0.11", default-features = false, features = ["rustls-tls"] }
+# NetworkManager access over D-Bus, replacing nmcli. Already in the tree via
+# libcosmic's dbus-config feature, so this adds no new transitive deps.
+zbus = "5"
+# getifaddrs(3) for interface addresses, replacing `ip addr show`.
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

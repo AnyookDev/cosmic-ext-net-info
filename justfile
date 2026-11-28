@@ -1,140 +1,80 @@
+# Justfile following the pop-os/cosmic-applet-template conventions.
+# https://github.com/pop-os/cosmic-applet-template
+#
+# The template generates its desktop/metainfo files with `xdgen`; this project
+# keeps them hand-written under data/, so the codegen steps are omitted. The
+# relocatable `rootdir`/`prefix` install layout is kept so packagers can place
+# files wherever they need.
+
 name := 'cosmic-ext-net-info'
-export APPID := 'io.github.AnyookDev.cosmic-ext-net-info'
+appid := 'io.github.AnyookDev.cosmic-ext-net-info'
 
-# Local user installation paths (no sudo needed)
-home := env_var('HOME')
-rootdir := home / '.local'
-bindir := 'bin'
-sharedir := 'share'
-iconsdir := sharedir / 'icons/hicolor'
-appdir := sharedir / 'applications'
-metainfodir := sharedir / 'metainfo'
+# Relocatable install prefix. Defaults to a system install under /usr;
+# for a user-local install run:  just rootdir="$HOME" prefix=.local install
+rootdir := ''
+prefix := '/usr'
 
-base-dir := absolute_path(rootdir)
-targetdir := 'target'
-bin-src := targetdir / 'release' / name
-bin-dst := base-dir / bindir / name
+# Installation paths (shared between install and uninstall)
+base-dir := absolute_path(clean(rootdir / prefix))
+cargo-target-dir := env('CARGO_TARGET_DIR', 'target')
 
-# Build the applet
-build:
-    cargo build --release
+bin-src := cargo-target-dir / 'release' / name
+bin-dst := base-dir / 'bin' / name
+desktop-dst := base-dir / 'share' / 'applications' / appid + '.desktop'
+# AppStream 1.x reads share/metainfo. (The upstream template still writes to
+# share/appdata, the deprecated location; we use the current one.)
+metainfo-dst := base-dir / 'share' / 'metainfo' / appid + '.metainfo.xml'
+icon-dst := base-dir / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps' / appid + '.svg'
 
-# Build and install locally to ~/.local
-install: build
-    #!/usr/bin/env bash
-    set -ex
-    
-    # Create directories
-    mkdir -p {{base-dir}}/{{bindir}}
-    mkdir -p {{base-dir}}/{{appdir}}
-    mkdir -p {{base-dir}}/{{iconsdir}}/scalable/apps
-    mkdir -p {{base-dir}}/{{metainfodir}}
-    
-    # Install binary
-    cp {{bin-src}} {{bin-dst}}
-    chmod +x {{bin-dst}}
-    
-    # Install desktop file
-    cp data/{{APPID}}.desktop {{base-dir}}/{{appdir}}/
-    
-    # Install icon
-    cp data/icons/scalable/apps/{{APPID}}.svg {{base-dir}}/{{iconsdir}}/scalable/apps/
-    
-    # Install metainfo (if it exists)
-    if [ -f data/{{APPID}}.metainfo.xml ]; then
-        cp data/{{APPID}}.metainfo.xml {{base-dir}}/{{metainfodir}}/
-    fi
-    
-    echo "✓ Installed {{name}} to {{base-dir}}"
-    echo "  Binary: {{bin-dst}}"
-    echo "  Desktop: {{base-dir}}/{{appdir}}/{{APPID}}.desktop"
-    echo "  Icon: {{base-dir}}/{{iconsdir}}/scalable/apps/{{APPID}}.svg"
-    echo "  Metainfo: {{base-dir}}/{{metainfodir}}/{{APPID}}.metainfo.xml (if present)"
-    echo ""
-    echo "Make sure {{base-dir}}/{{bindir}} is in your PATH:"
-    echo '  export PATH="$HOME/.local/bin:$PATH"'
-    echo ""
-    echo "Log out and back in for COSMIC to detect the applet."
+# Default recipe
+default: build-release
 
-# Install to system (requires sudo)
-install-system: build
-    #!/usr/bin/env bash
-    set -ex
-    
-    sudo mkdir -p /usr/{{bindir}}
-    sudo mkdir -p /usr/{{appdir}}
-    sudo mkdir -p /usr/{{iconsdir}}/scalable/apps
-    sudo mkdir -p /usr/{{metainfodir}}
-    
-    sudo cp {{bin-src}} /usr/{{bindir}}/
-    sudo chmod +x /usr/{{bindir}}/{{name}}
-    
-    sudo cp data/{{APPID}}.desktop /usr/{{appdir}}/
-    sudo cp data/icons/scalable/apps/{{APPID}}.svg /usr/{{iconsdir}}/scalable/apps/
-    
-    if [ -f data/{{APPID}}.metainfo.xml ]; then
-        sudo cp data/{{APPID}}.metainfo.xml /usr/{{metainfodir}}/
-    fi
-    
-    echo "✓ Installed system-wide to /usr"
-    echo "Log out and back in for COSMIC to detect the applet."
+# Compile with the debug profile
+build-debug *args:
+    cargo build {{args}}
 
-# Uninstall from ~/.local
-uninstall:
-    rm -f {{bin-dst}}
-    rm -f {{base-dir}}/{{appdir}}/{{APPID}}.desktop
-    rm -f {{base-dir}}/{{iconsdir}}/scalable/apps/{{APPID}}.svg
-    rm -f {{base-dir}}/{{metainfodir}}/{{APPID}}.metainfo.xml
-    echo "✓ Uninstalled from {{base-dir}}"
+# Compile with the release profile
+build-release *args: (build-debug '--release' args)
 
-# Uninstall system install
-uninstall-system:
-    sudo rm -f /usr/{{bindir}}/{{name}}
-    sudo rm -f /usr/{{appdir}}/{{APPID}}.desktop
-    sudo rm -f /usr/{{iconsdir}}/scalable/apps/{{APPID}}.svg
-    sudo rm -f /usr/{{metainfodir}}/{{APPID}}.metainfo.xml
-    echo "✓ Uninstalled from /usr"
+# Run clippy
+check:
+    cargo clippy --all-targets
 
-# Clean build artifacts
-clean:
-    cargo clean
-
-# Run with logging for debugging
+# Run the applet with useful logging
 run:
     RUST_LOG=cosmic_ext_net_info=info,libcosmic=warn,cosmic::applet=debug cargo run
 
-# Run the installed version
-run-installed:
-    {{bin-dst}}
+# Run the test suite
+test:
+    cargo test
 
-# Format code
+# Format the source
 fmt:
     cargo fmt
 
-# Check code
-check:
-    cargo check
-    cargo clippy --all-features
+# Remove build artifacts
+clean:
+    cargo clean
 
-# Verify installation exists
-verify:
-    #!/usr/bin/env bash
-    echo "Checking installation..."
-    test -f {{bin-dst}} && echo "✓ Binary: {{bin-dst}}" || echo "✗ Binary missing"
-    test -f {{base-dir}}/{{appdir}}/{{APPID}}.desktop && echo "✓ Desktop file" || echo "✗ Desktop file missing"
-    test -f {{base-dir}}/{{iconsdir}}/scalable/apps/{{APPID}}.svg && echo "✓ Icon" || echo "✗ Icon missing"
-    test -f {{base-dir}}/{{metainfodir}}/{{APPID}}.metainfo.xml && echo "✓ Metainfo" || echo "✗ Metainfo missing"
-    echo ""
-    echo "PATH check:"
-    echo $PATH | grep -q "{{rootdir}}/{{bindir}}" && echo "✓ ~/.local/bin in PATH" || echo "⚠ ~/.local/bin NOT in PATH"
+# Install the binary, desktop entry, metainfo, and icon.
+# For a user-local install (no sudo):
+#   just rootdir="$HOME" prefix=.local install
+install: build-release
+    install -Dm0755 {{ bin-src }} {{ bin-dst }}
+    install -Dm0644 data/{{ appid }}.desktop {{ desktop-dst }}
+    install -Dm0644 data/{{ appid }}.metainfo.xml {{ metainfo-dst }}
+    install -Dm0644 data/icons/scalable/apps/{{ appid }}.svg {{ icon-dst }}
 
-# Build for distribution (creates tarball)
-dist: build
+# Remove installed files
+uninstall:
+    rm -f {{ bin-dst }} {{ desktop-dst }} {{ metainfo-dst }} {{ icon-dst }}
+
+# Build a source tarball for distribution (secondary to Flatpak)
+dist:
     #!/usr/bin/env bash
-    mkdir -p target/dist/{{name}}
-    cp {{bin-src}} target/dist/{{name}}/
-    cp -r data target/dist/{{name}}/
-    cp justfile target/dist/{{name}}/
-    cp Cargo.toml target/dist/{{name}}/
-    tar -czf target/dist/{{name}}.tar.gz -C target/dist {{name}}
-    echo "✓ Created target/dist/{{name}}.tar.gz"
+    set -eu
+    mkdir -p target/dist/{{ name }}
+    cp -r src data Cargo.toml Cargo.lock justfile README.md LICENSE target/dist/{{ name }}/
+    tar -czf target/dist/{{ name }}-src.tar.gz -C target/dist {{ name }}
+    rm -rf target/dist/{{ name }}
+    echo "Created target/dist/{{ name }}-src.tar.gz"
