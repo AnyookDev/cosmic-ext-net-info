@@ -454,18 +454,6 @@ pub struct Window {
     /// each frame — the cache never hit and entries accumulated (0.3). Created
     /// once in `init` and reused.
     autosize_id: widget::Id,
-    /// The width the panel has actually allocated to this applet, in logical
-    /// pixels, from `on_window_resize`. `None` until the first resize arrives.
-    ///
-    /// This — not `suggested_bounds` — is the right signal for constraining the
-    /// panel content. Measured: `suggested_bounds` is the compositor's
-    /// `configure_bounds` for the window, i.e. the *output* size (1280×720
-    /// here), which is useless as a width limit. `on_window_resize` reports the
-    /// real slot (286px with four items, 20px with none). Constraining to
-    /// `suggested_bounds` therefore applied a 1272px limit that never bound,
-    /// while the actual surface was much narrower — which is why long content
-    /// overran and crowded neighbouring applets.
-    allocated_width: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -560,7 +548,6 @@ impl cosmic::Application for Window {
             ip_fetch_started: None,
             vpn_active: false,
             autosize_id: widget::Id::unique(),
-            allocated_width: None,
         };
 
         // 0.6: only fetch what is actually displayed. Previously all four ran
@@ -588,13 +575,6 @@ impl cosmic::Application for Window {
         }
 
         (window, cosmic::Task::batch(initial_tasks))
-    }
-
-    fn on_window_resize(&mut self, _id: Id, width: f32, height: f32) {
-        // The panel has (re)allocated our surface. This is the width we must fit
-        // into; `suggested_bounds` is the output size and is not usable for this.
-        self.allocated_width = Some(width);
-        let _ = height;
     }
 
     fn on_close_requested(&self, id: Id) -> Option<Message> {
@@ -655,29 +635,27 @@ impl cosmic::Application for Window {
             row.into()
         };
 
-        // Phase 3.3: ellipsize against the width the panel has allocated.
+        // The applet sizes to its own content, exactly as v0.1.0 did. It does
+        // not cap itself to the width the panel has allocated, and its items do
+        // not ellipsize.
         //
-        // `autosize` sizes to content by default (`auto_width: true`), which is
-        // what let long text overrun the space the panel gave us.
+        // Phase 3.3 added a `max_width` cap (fed by `on_window_resize`) plus a
+        // per-item `ellipsize`, so that long content would fold into a trailing
+        // "…" inside Network Info's own slot. That was the wrong fix: the
+        // applet's desktop entry carries only `X-OverflowPriority`, which puts
+        // it in the panel's MOVABLE list, so the panel relocates *other*
+        // applets into its overflow popup when space runs short — it never
+        // shrinks Network Info in place. Capping our width therefore only made
+        // Network Info truncate its own text while the panel was perfectly
+        // willing to give it the room. Content-sized is both simpler and what
+        // the panel expects from an applet with this overflow priority.
         //
-        // The width comes from `on_window_resize`, NOT from `suggested_bounds`.
-        // `suggested_bounds` is the compositor's `configure_bounds` for the
-        // window — the *output* size (measured at 1280×720 here), so capping to
-        // it applied a ~1272px limit that never bound while the real surface was
-        // 286px. `on_window_resize` reports the actual slot, so the content
-        // ellipsizes to fit instead of spilling over neighbouring applets.
-        //
-        // Until the first resize arrives there is no known width, so the
-        // previous content-sized behaviour is kept rather than guessing.
-        let mut autosize = widget::autosize::autosize(
+        // Do not re-add a width cap without also re-adding `X-OverflowMinSize`
+        // and re-testing under a real panel (see the desktop entry's comment).
+        let autosize = widget::autosize::autosize(
             widget::mouse_area(content).on_press(Message::TogglePopup),
             self.autosize_id.clone(),
         );
-        if let Some(width) = self.allocated_width {
-            // Leave a small margin; the panel adds padding around the applet.
-            let max_width = (width - 8.0).max(24.0);
-            autosize = autosize.auto_width(false).max_width(max_width);
-        }
 
         // Phase 3.2: full detail on hover. The tooltip is a Wayland subsurface
         // owned by the panel, so it is driven through surface actions rather
@@ -1063,12 +1041,7 @@ impl Window {
             Segment::LocalIp => abbreviate_ip(&self.local_display),
         };
 
-        Some(
-            widget::text(text)
-                .class(class)
-                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .into(),
-        )
+        Some(widget::text(text).class(class).into())
     }
 }
 
