@@ -5,14 +5,26 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "COSMIC panel applet displaying network, VPN, and IP address information"
 repository = "https://github.com/AnyookDev/cosmic-ext-net-info"
-rust-version = "1.71"
+# MSRV. Not a free choice: the dependency tree requires up to 1.93 (libcosmic),
+# so a lower value here would be a false promise to source builders. Verified
+# with `cargo metadata`. The Flatpak build uses the rust-stable SDK extension
+# (currently 1.98).
+rust-version = "1.93"
 
 [[bin]]
 name = "cosmic-ext-net-info"
 path = "src/main.rs"
 
 [dependencies]
-libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["applet", "tokio", "wayland"] }
+# Deliberately NOT pinned with `rev`/`tag` here. libcosmic is also referenced
+# bare by a transitive dependency (cosmic-panel), and a `rev` makes Cargo treat
+# the two references as *different sources*, duplicating libcosmic's workspace
+# crates. That breaks offline vendoring for the Flatpak build
+# (flatpak-cargo-generator emits one replacement per URL, so the bare form has
+# no mapping). Reproducibility comes from the committed Cargo.lock, which pins
+# the exact commit; build with `cargo build --locked`. This matches the
+# convention of other COSMIC applets (weather, minimon both use a bare URL).
+libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ["applet", "tokio", "wayland"] }
 serde = { version = "1.0", features = ["derive"] }
 # `process` was dropped: the applet no longer spawns subprocesses (Phase 2.4).
 tokio = { version = "1.35", features = ["rt", "time"] }

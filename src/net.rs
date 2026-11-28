@@ -61,9 +61,7 @@ impl Interface {
     /// Interface-name prefixes indicating a VPN tunnel. Kept vendor-neutral: a tunnel
     /// may be `tun*`/`tap*` (OpenVPN and others) as well as `wg*`.
     pub fn is_tunnel_name(&self) -> bool {
-        self.name.starts_with("wg")
-            || self.name.starts_with("tun")
-            || self.name.starts_with("tap")
+        self.name.starts_with("wg") || self.name.starts_with("tun") || self.name.starts_with("tap")
     }
 }
 
@@ -373,7 +371,10 @@ pub async fn wifi_ssid(bus: &zbus::Connection, iface: &str) -> Option<String> {
 }
 
 /// Read `Ssid` from a device's `ActiveAccessPoint`.
-async fn active_ap_ssid(bus: &zbus::Connection, device: &zbus::zvariant::ObjectPath<'_>) -> Option<String> {
+async fn active_ap_ssid(
+    bus: &zbus::Connection,
+    device: &zbus::zvariant::ObjectPath<'_>,
+) -> Option<String> {
     use zbus::proxy;
 
     #[proxy(
@@ -434,13 +435,17 @@ mod tests {
     // ---- parse_proc_net_route --------------------------------------------
 
     // Real `/proc/net/route` from a machine with one default route.
-    const ROUTE_TABLE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+    const ROUTE_TABLE: &str =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
 enp1s0\t00000000\t017AA8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
 enp1s0\t007AA8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0";
 
     #[test]
     fn finds_default_interface() {
-        assert_eq!(parse_proc_net_route(ROUTE_TABLE), Some("enp1s0".to_string()));
+        assert_eq!(
+            parse_proc_net_route(ROUTE_TABLE),
+            Some("enp1s0".to_string())
+        );
     }
 
     #[test]
@@ -544,9 +549,9 @@ wg0\t00000000\t00000000\t0003";
         let all = vec![
             iface("lo", 0x9, "unknown"),
             iface("enp1s0", 0x1003, "up"),
-            iface("enp2s0", 0x1003, "down"),   // disconnected NIC
-            iface("wg0", 0x10d1, "unknown"),   // live tunnel
-            iface("wg1", 0x10d0, "down"),      // down tunnel
+            iface("enp2s0", 0x1003, "down"), // disconnected NIC
+            iface("wg0", 0x10d1, "unknown"), // live tunnel
+            iface("wg1", 0x10d0, "down"),    // down tunnel
         ];
         let tunnels: Vec<String> = all
             .into_iter()
@@ -588,4 +593,3 @@ wg0\t00000000\t00000000\t0003";
         assert_eq!(conn.name, "Wired connection 1");
     }
 }
-
