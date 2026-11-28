@@ -1,5 +1,6 @@
 use cosmic::app::Core;
 use cosmic::cosmic_config::{self, cosmic_config_derive::CosmicConfigEntry, CosmicConfigEntry};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::futures::SinkExt;
 use cosmic::iced::platform_specific::shell::commands::popup::{destroy_popup, get_popup};
 use cosmic::iced::{window::Id, Alignment, Length, Limits, Subscription};
@@ -465,10 +466,24 @@ impl cosmic::Application for Window {
             }
         };
 
-        let content = widget::autosize::autosize(
+        // Phase 3.3: ellipsize against the width the panel actually offers.
+        //
+        // `autosize` sizes to content by default (`auto_width: true`), which is
+        // what let long text stretch the panel. `suggested_bounds` is the width
+        // the panel is willing to give us, so when it is known we stop
+        // auto-sizing the width and cap it — the text then ellipsizes instead of
+        // pushing the panel wider. When it is unknown we leave the previous
+        // behaviour, so a missing hint cannot make the applet collapse to
+        // nothing.
+        let mut autosize = widget::autosize::autosize(
             widget::mouse_area(content).on_press(Message::TogglePopup),
             self.autosize_id.clone(),
         );
+        if let Some(bounds) = self.core.applet.suggested_bounds {
+            // Leave a small margin; the panel adds padding around the applet.
+            let max_width = (bounds.width - 8.0).max(24.0);
+            autosize = autosize.auto_width(false).max_width(max_width);
+        }
 
         // Phase 3.2: full detail on hover. The tooltip is a Wayland subsurface
         // owned by the panel, so it is driven through surface actions rather
@@ -477,7 +492,7 @@ impl cosmic::Application for Window {
         self.core
             .applet
             .applet_tooltip::<Message>(
-                content,
+                autosize,
                 self.network_info
                     .format_tooltip(&self.public_display, &self.local_display),
                 self.popup.is_some(),
@@ -876,7 +891,12 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(network_text).class(class).into());
+            parts.push(
+                widget::text(network_text)
+                    .class(class)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                    .into(),
+            );
         }
 
         if self.config.show_vpn {
@@ -886,7 +906,12 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(vpn_text).class(class).into());
+            parts.push(
+                widget::text(vpn_text)
+                    .class(class)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                    .into(),
+            );
         }
 
         if parts.is_empty() {
@@ -918,7 +943,12 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(local_text.clone()).class(class).into());
+            parts.push(
+                widget::text(local_text.clone())
+                    .class(class)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                    .into(),
+            );
         }
 
         if self.config.show_public_ip {
@@ -927,7 +957,12 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(public_text).class(class).into());
+            parts.push(
+                widget::text(public_text)
+                    .class(class)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                    .into(),
+            );
         }
 
         if !show_local_first && self.config.show_local_ip {
@@ -936,7 +971,12 @@ impl Window {
             } else {
                 cosmic::theme::Text::Default
             };
-            parts.push(widget::text(local_text).class(class).into());
+            parts.push(
+                widget::text(local_text)
+                    .class(class)
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                    .into(),
+            );
         }
 
         if parts.is_empty() {
