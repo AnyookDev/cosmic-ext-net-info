@@ -23,79 +23,146 @@ const PUBLIC_IP_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// One element the panel can display.
+///
+/// The order of segments in the config *is* the order they appear in the panel.
+/// This replaces the earlier two-group model (a network group and an IP group,
+/// swappable as wholes), which could not express "VPN before network" — the
+/// concrete gap this phase exists to close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LayoutPreset {
-    NetworkThenIp,
-    IpThenNetwork,
+pub enum Segment {
+    Network,
+    Vpn,
+    PublicIp,
+    LocalIp,
 }
 
-impl Default for LayoutPreset {
-    fn default() -> Self {
-        LayoutPreset::NetworkThenIp
+impl Segment {
+    /// Every segment, in the default order.
+    pub const ALL: [Segment; 4] = [
+        Segment::Network,
+        Segment::Vpn,
+        Segment::PublicIp,
+        Segment::LocalIp,
+    ];
+
+    /// Short human-readable name, for the settings UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Segment::Network => "Network",
+            Segment::Vpn => "VPN",
+            Segment::PublicIp => "Public IP",
+            Segment::LocalIp => "Local IP",
+        }
+    }
+
+    /// Whether this segment is shown by default.
+    pub fn default_enabled(self) -> bool {
+        matches!(self, Segment::PublicIp)
+    }
+
+    /// Whether this segment is accent-coloured by default.
+    pub fn default_accent(self) -> bool {
+        matches!(self, Segment::Network | Segment::PublicIp)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum IpOrder {
-    LocalThenPublic,
-    PublicThenLocal,
+/// A segment plus its per-segment settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SegmentConfig {
+    pub segment: Segment,
+    pub enabled: bool,
+    pub accent: bool,
 }
 
-impl Default for IpOrder {
-    fn default() -> Self {
-        IpOrder::PublicThenLocal
+impl SegmentConfig {
+    /// Defaults for `segment`: only the public IP is shown, matching the
+    /// applet's long-standing default.
+    pub fn new(segment: Segment) -> Self {
+        Self {
+            segment,
+            enabled: segment.default_enabled(),
+            accent: segment.default_accent(),
+        }
     }
 }
 
+/// Panel configuration.
+///
+/// Version 3 replaced the flat set of `show_*`/`*_accent` booleans with an
+/// ordered segment list. Existing v2 settings are **not** migrated: the fields
+/// are entirely different, and the loader starts fresh at v3. Since the shipped
+/// defaults were also the previous defaults, this only affects someone who had
+/// customised, and they can re-apply their choices once.
 #[derive(Debug, Clone, CosmicConfigEntry, PartialEq)]
-#[version = 2]
+#[version = 3]
 pub struct NetMonitorConfig {
-    pub layout: LayoutPreset,
-    pub ip_order: IpOrder,
-    pub show_network: bool,
-    pub show_vpn: bool,
-    pub show_public_ip: bool,
-    pub show_local_ip: bool,
-    pub network_accent: bool,
-    pub vpn_accent: bool,
-    pub public_ip_accent: bool,
-    pub local_ip_accent: bool,
+    /// Segments in display order. `validate` guarantees this holds each of the
+    /// four segments exactly once.
+    pub segments: Vec<SegmentConfig>,
 }
 
 impl Default for NetMonitorConfig {
     fn default() -> Self {
         Self {
-            layout: LayoutPreset::default(),
-            ip_order: IpOrder::default(),
-            show_network: false,
-            show_vpn: false,
-            show_public_ip: true,
-            show_local_ip: false,
-            network_accent: true,
-            vpn_accent: false,
-            public_ip_accent: true,
-            local_ip_accent: false,
+            segments: Segment::ALL
+                .iter()
+                .copied()
+                .map(SegmentConfig::new)
+                .collect(),
         }
     }
 }
 
 impl NetMonitorConfig {
-    /// Validate and sanitize config values on load
+    /// Validate and repair config on load.
+    ///
+    /// Manual edits, a truncated file, or a future schema change could leave the
+    /// list missing a segment, holding duplicates, or empty. Rather than trust
+    /// it, rebuild a well-formed list: any segment present keeps its settings,
+    /// and anything missing is appended with defaults. Order is preserved.
     fn validate(&mut self) {
-        // Log warning if all visibility toggles are disabled
-        // (The ⋯ fallback handles this, but user should know)
-        if !self.show_network && !self.show_vpn && !self.show_public_ip && !self.show_local_ip {
-            eprintln!("Warning: All visibility toggles disabled in config, showing placeholder");
+        let mut repaired: Vec<SegmentConfig> = Vec::with_capacity(Segment::ALL.len());
+
+        // Keep the user's order and settings for each segment seen once.
+        for existing in &self.segments {
+            if repaired.iter().any(|s| s.segment == existing.segment) {
+                continue; // duplicate — drop it
+            }
+            repaired.push(existing.clone());
         }
 
-        // Defensive validation: ensure enums are valid (should always be, but protects against manual file edits)
-        match self.layout {
-            LayoutPreset::NetworkThenIp | LayoutPreset::IpThenNetwork => {}
+        // Append anything missing, so the picker and panel always have all four.
+        for segment in Segment::ALL {
+            if !repaired.iter().any(|s| s.segment == segment) {
+                repaired.push(SegmentConfig::new(segment));
+            }
         }
 
-        match self.ip_order {
-            IpOrder::LocalThenPublic | IpOrder::PublicThenLocal => {}
+        self.segments = repaired;
+
+        if self.enabled_segments().next().is_none() {
+            eprintln!("Warning: All segments disabled in config, showing placeholder");
         }
+    }
+
+    /// The enabled segments, in display order.
+    pub fn enabled_segments(&self) -> impl Iterator<Item = &SegmentConfig> {
+        self.segments.iter().filter(|s| s.enabled)
+    }
+
+    /// Move `segment` one position earlier (`delta < 0`) or later (`delta > 0`)
+    /// in the display order. Out-of-range moves are no-ops.
+    pub fn move_segment(&mut self, segment: Segment, delta: isize) {
+        let Some(from) = self.segments.iter().position(|s| s.segment == segment) else {
+            return;
+        };
+        let to = from as isize + delta;
+        if to < 0 || to as usize >= self.segments.len() {
+            return;
+        }
+        let to = to as usize;
+        self.segments.swap(from, to);
     }
 }
 
@@ -289,16 +356,12 @@ pub enum Message {
     /// Surface actions from the tooltip widget (Phase 3.2). The tooltip is a
     /// Wayland subsurface, so it drives itself through the surface action API.
     Surface(cosmic::surface::Action<Message>),
-    SelectLayout(LayoutPreset),
-    SelectIpOrder(IpOrder),
-    ToggleShowNetwork,
-    ToggleShowVpn,
-    ToggleShowPublicIp,
-    ToggleShowLocalIp,
-    ToggleNetworkAccent,
-    ToggleVpnAccent,
-    TogglePublicIpAccent,
-    ToggleLocalIpAccent,
+    /// Enable/disable one segment (Phase 3.4).
+    ToggleSegment(Segment),
+    /// Accent-colour one segment.
+    ToggleSegmentAccent(Segment),
+    /// Move one segment earlier (`-1`) or later (`+1`) in the panel order.
+    MoveSegment(Segment, isize),
     ToggleAdvancedSection,
     UpdateConfig(NetMonitorConfig),
     RefreshNetwork,
@@ -349,11 +412,17 @@ impl cosmic::Application for Window {
 
         // Snapshot visibility before `config` moves into the window, so the
         // initial fetches can be gated the same way the subscriptions are (0.6).
+        let enabled = |seg: Segment| {
+            config
+                .segments
+                .iter()
+                .any(|s| s.segment == seg && s.enabled)
+        };
         let (want_network, want_vpn, want_public_ip, want_local_ip) = (
-            config.show_network || config.show_vpn,
-            config.show_vpn,
-            config.show_public_ip,
-            config.show_local_ip,
+            enabled(Segment::Network),
+            enabled(Segment::Vpn),
+            enabled(Segment::PublicIp),
+            enabled(Segment::LocalIp),
         );
 
         let window = Window {
@@ -408,62 +477,32 @@ impl cosmic::Application for Window {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let mut network_elements: Vec<Element<'_, Message>> = Vec::new();
-        let mut ip_elements: Vec<Element<'_, Message>> = Vec::new();
-
-        if self.config.show_network || self.config.show_vpn {
-            if let Some(el) = self.build_network_widget() {
-                network_elements.push(el);
+        // Build one element per enabled segment, in configured order. The order
+        // of `config.segments` *is* the panel order (Phase 3.4).
+        let mut elements: Vec<Element<'_, Message>> = Vec::new();
+        for seg in self.config.enabled_segments() {
+            if let Some(el) = self.build_segment(seg) {
+                elements.push(el);
             }
         }
 
-        if self.config.show_public_ip || self.config.show_local_ip {
-            if let Some(el) = self.build_ip_widget() {
-                ip_elements.push(el);
-            }
-        }
-
-        let nothing_visible = network_elements.is_empty() && ip_elements.is_empty();
-
-        let content: Element<'_, Message> = if nothing_visible {
+        let content: Element<'_, Message> = if elements.is_empty() {
             widget::text("⋯").into()
+        } else if elements.len() == 1 {
+            elements.remove(0)
         } else {
-            match self.config.layout {
-                LayoutPreset::NetworkThenIp => {
-                    let mut elements = Vec::new();
-                    if !network_elements.is_empty() {
-                        elements.push(network_elements.remove(0));
-                    }
-                    if !ip_elements.is_empty() {
-                        elements.push(ip_elements.remove(0));
-                    }
-                    if elements.len() == 2 {
-                        widget::row![elements.remove(0), widget::text(" | "), elements.remove(0)]
-                            .into()
-                    } else if elements.len() == 1 {
-                        elements.remove(0)
-                    } else {
-                        widget::text("").into()
-                    }
-                }
-                LayoutPreset::IpThenNetwork => {
-                    let mut elements = Vec::new();
-                    if !ip_elements.is_empty() {
-                        elements.push(ip_elements.remove(0));
-                    }
-                    if !network_elements.is_empty() {
-                        elements.push(network_elements.remove(0));
-                    }
-                    if elements.len() == 2 {
-                        widget::row![elements.remove(0), widget::text(" | "), elements.remove(0)]
-                            .into()
-                    } else if elements.len() == 1 {
-                        elements.remove(0)
-                    } else {
-                        widget::text("").into()
-                    }
+            // Join with a separator between each pair. Built as a single row so
+            // the separator styling is one place, and so the whole item
+            // ellipsizes as a unit.
+            let mut row = widget::Row::new();
+            let last = elements.len() - 1;
+            for (i, el) in elements.into_iter().enumerate() {
+                row = row.push(el);
+                if i != last {
+                    row = row.push(widget::text(" | "));
                 }
             }
+            row.into()
         };
 
         // Phase 3.3: ellipsize against the width the panel actually offers.
@@ -504,79 +543,57 @@ impl cosmic::Application for Window {
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
 
-        let toggles_section = settings::section()
-            .add(
-                settings::item::builder("Network connection(s)")
-                    .toggler(self.config.show_network, |_| Message::ToggleShowNetwork),
-            )
-            .add(
-                settings::item::builder("VPN tunnel(s)")
-                    .toggler(self.config.show_vpn, |_| Message::ToggleShowVpn),
-            )
-            .add(
-                settings::item::builder("Public IP address")
-                    .toggler(self.config.show_public_ip, |_| Message::ToggleShowPublicIp),
-            )
-            .add(
-                settings::item::builder("Local IP address")
-                    .toggler(self.config.show_local_ip, |_| Message::ToggleShowLocalIp),
-            );
+        // Phase 3.4: one row per segment, in display order, each with an
+        // enable toggle, an accent toggle, and move up/down controls. This is
+        // what lets the user order all four elements freely — the previous
+        // group-swap model could not express "VPN before network".
+        let mut segment_section = settings::section().title("Panel items");
 
-        static LAYOUT_NAMES: &[&str] = &["Network | IP", "IP | Network"];
+        let count = self.config.segments.len();
+        for (i, seg) in self.config.segments.iter().enumerate() {
+            let segment = seg.segment;
 
-        static LAYOUT_PRESETS: &[LayoutPreset] =
-            &[LayoutPreset::NetworkThenIp, LayoutPreset::IpThenNetwork];
+            // Move controls, disabled at the ends.
+            let mut controls = widget::Row::new().spacing(spacing.space_xxs);
+            if i > 0 {
+                controls = controls.push(
+                    widget::button::icon(widget::icon::from_name("go-up-symbolic"))
+                        .on_press(Message::MoveSegment(segment, -1)),
+                );
+            }
+            if i + 1 < count {
+                controls = controls.push(
+                    widget::button::icon(widget::icon::from_name("go-down-symbolic"))
+                        .on_press(Message::MoveSegment(segment, 1)),
+                );
+            }
 
-        static IP_ORDER_NAMES: &[&str] = &["Local IP | Public IP", "Public IP | Local IP"];
+            let item = widget::Row::new()
+                .push(
+                    widget::text(segment.label())
+                        .width(Length::Fill)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
+                )
+                .push(controls)
+                .push(
+                    // Accent toggle. Labelled by icon since space is tight at
+                    // the popup's fixed 360px width.
+                    widget::button::icon(widget::icon::from_name("applications-graphics-symbolic"))
+                        .on_press(Message::ToggleSegmentAccent(segment))
+                        .class(if seg.accent {
+                            cosmic::theme::Button::Suggested
+                        } else {
+                            cosmic::theme::Button::Standard
+                        }),
+                )
+                .push(
+                    widget::toggler(seg.enabled)
+                        .on_toggle(move |_| Message::ToggleSegment(segment)),
+                )
+                .align_y(Alignment::Center);
 
-        static IP_ORDERS: &[IpOrder] = &[IpOrder::LocalThenPublic, IpOrder::PublicThenLocal];
-
-        let current_layout_idx = LAYOUT_PRESETS
-            .iter()
-            .position(|preset| *preset == self.config.layout)
-            .unwrap_or(0);
-
-        let current_ip_order_idx = IP_ORDERS
-            .iter()
-            .position(|order| *order == self.config.ip_order)
-            .unwrap_or(0);
-
-        let advanced_content = widget::Column::new()
-            .push(settings::section().title("Layout").add(widget::dropdown(
-                LAYOUT_NAMES,
-                Some(current_layout_idx),
-                |idx| Message::SelectLayout(LAYOUT_PRESETS[idx]),
-            )))
-            .push(settings::section().title("IP Order").add(widget::dropdown(
-                IP_ORDER_NAMES,
-                Some(current_ip_order_idx),
-                |idx| Message::SelectIpOrder(IP_ORDERS[idx]),
-            )))
-            .push(
-                settings::section()
-                    .title("Accent Colors")
-                    .add(
-                        settings::item::builder("Network")
-                            .toggler(self.config.network_accent, |_| Message::ToggleNetworkAccent),
-                    )
-                    .add(
-                        settings::item::builder("VPN")
-                            .toggler(self.config.vpn_accent, |_| Message::ToggleVpnAccent),
-                    )
-                    .add(
-                        settings::item::builder("Public IP")
-                            .toggler(self.config.public_ip_accent, |_| {
-                                Message::TogglePublicIpAccent
-                            }),
-                    )
-                    .add(
-                        settings::item::builder("Local IP")
-                            .toggler(self.config.local_ip_accent, |_| {
-                                Message::ToggleLocalIpAccent
-                            }),
-                    ),
-            )
-            .spacing(spacing.space_s);
+            segment_section = segment_section.add(item);
+        }
 
         let advanced_section = widget::container(
             widget::Column::new()
@@ -597,7 +614,14 @@ impl cosmic::Application for Window {
                     .width(Length::Fill),
                 )
                 .push_maybe(if self.advanced_expanded {
-                    Some(advanced_content)
+                    Some(
+                        widget::Column::new()
+                            .push(widget::text(
+                                "Use the arrows to arrange the panel items; the \
+                                 order here is the order they appear.",
+                            ))
+                            .spacing(spacing.space_s),
+                    )
                 } else {
                     None
                 })
@@ -606,7 +630,7 @@ impl cosmic::Application for Window {
         .padding([spacing.space_s, 0]);
 
         let content = widget::Column::new()
-            .push(toggles_section)
+            .push(segment_section)
             .push(advanced_section)
             .spacing(spacing.space_m)
             .padding(spacing.space_m);
@@ -620,7 +644,14 @@ impl cosmic::Application for Window {
         // ~8 `ip`/`nmcli` subprocesses every 5s computing strings nobody showed.
         let mut subscriptions = Vec::new();
 
-        if self.config.show_network || self.config.show_vpn {
+        let enabled = |seg: Segment| {
+            self.config
+                .segments
+                .iter()
+                .any(|s| s.segment == seg && s.enabled)
+        };
+
+        if enabled(Segment::Network) || enabled(Segment::Vpn) {
             subscriptions.push(Subscription::run(|| {
                 cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
                     let mut interval = time::interval(NETWORK_REFRESH_INTERVAL);
@@ -632,7 +663,7 @@ impl cosmic::Application for Window {
             }));
         }
 
-        if self.config.show_local_ip {
+        if enabled(Segment::LocalIp) {
             subscriptions.push(Subscription::run(|| {
                 cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
                     // 0.4: was a hardcoded `Duration::from_secs(5)`, a second
@@ -648,7 +679,7 @@ impl cosmic::Application for Window {
             }));
         }
 
-        if self.config.show_public_ip {
+        if enabled(Segment::PublicIp) {
             subscriptions.push(Subscription::run(|| {
                 cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
                     let mut interval = time::interval(PUBLIC_IP_REFRESH_INTERVAL);
@@ -702,44 +733,30 @@ impl cosmic::Application for Window {
             Message::Surface(action) => {
                 return cosmic::task::message(cosmic::Action::Surface(action));
             }
-            Message::SelectLayout(layout) => {
-                self.config.layout = layout;
+            Message::ToggleSegment(segment) => {
+                if let Some(seg) = self
+                    .config
+                    .segments
+                    .iter_mut()
+                    .find(|s| s.segment == segment)
+                {
+                    seg.enabled = !seg.enabled;
+                }
                 self.save_config();
             }
-            Message::SelectIpOrder(order) => {
-                self.config.ip_order = order;
+            Message::ToggleSegmentAccent(segment) => {
+                if let Some(seg) = self
+                    .config
+                    .segments
+                    .iter_mut()
+                    .find(|s| s.segment == segment)
+                {
+                    seg.accent = !seg.accent;
+                }
                 self.save_config();
             }
-            Message::ToggleShowNetwork => {
-                self.config.show_network = !self.config.show_network;
-                self.save_config();
-            }
-            Message::ToggleShowVpn => {
-                self.config.show_vpn = !self.config.show_vpn;
-                self.save_config();
-            }
-            Message::ToggleShowPublicIp => {
-                self.config.show_public_ip = !self.config.show_public_ip;
-                self.save_config();
-            }
-            Message::ToggleShowLocalIp => {
-                self.config.show_local_ip = !self.config.show_local_ip;
-                self.save_config();
-            }
-            Message::ToggleNetworkAccent => {
-                self.config.network_accent = !self.config.network_accent;
-                self.save_config();
-            }
-            Message::ToggleVpnAccent => {
-                self.config.vpn_accent = !self.config.vpn_accent;
-                self.save_config();
-            }
-            Message::TogglePublicIpAccent => {
-                self.config.public_ip_accent = !self.config.public_ip_accent;
-                self.save_config();
-            }
-            Message::ToggleLocalIpAccent => {
-                self.config.local_ip_accent = !self.config.local_ip_accent;
+            Message::MoveSegment(segment, delta) => {
+                self.config.move_segment(segment, delta);
                 self.save_config();
             }
             Message::ToggleAdvancedSection => {
@@ -877,115 +894,34 @@ impl Window {
         self.ip_fetch_started = None;
     }
 
-    fn build_network_widget(&self) -> Option<Element<'_, Message>> {
-        if !self.config.show_network && !self.config.show_vpn {
-            return None;
-        }
-
-        let mut parts: Vec<Element<'_, Message>> = Vec::new();
-
-        if self.config.show_network {
-            let network_text = self.network_info.format_networks();
-            let class = if self.config.network_accent {
-                cosmic::theme::Text::Accent
-            } else {
-                cosmic::theme::Text::Default
-            };
-            parts.push(
-                widget::text(network_text)
-                    .class(class)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .into(),
-            );
-        }
-
-        if self.config.show_vpn {
-            let vpn_text = self.network_info.format_vpn();
-            let class = if self.config.vpn_accent {
-                cosmic::theme::Text::Accent
-            } else {
-                cosmic::theme::Text::Default
-            };
-            parts.push(
-                widget::text(vpn_text)
-                    .class(class)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .into(),
-            );
-        }
-
-        if parts.is_empty() {
-            None
-        } else if parts.len() == 2 {
-            Some(widget::row![parts.remove(0), widget::text("   "), parts.remove(0)].into())
+    /// Build the panel element for one segment.
+    ///
+    /// Returns `None` only if the segment has nothing to show, so a segment can
+    /// be enabled yet render nothing (e.g. VPN with no tunnel would still show
+    /// its placeholder, so in practice this is unreachable today — but the
+    /// signature keeps that possibility open rather than panicking).
+    fn build_segment(&self, seg: &SegmentConfig) -> Option<Element<'_, Message>> {
+        let class = if seg.accent {
+            cosmic::theme::Text::Accent
         } else {
-            Some(parts.remove(0))
-        }
-    }
+            cosmic::theme::Text::Default
+        };
 
-    fn build_ip_widget(&self) -> Option<Element<'_, Message>> {
-        if !self.config.show_public_ip && !self.config.show_local_ip {
-            return None;
-        }
+        // IP segments are abbreviated for the panel; the tooltip shows the full
+        // values (3.1 + 3.2).
+        let text = match seg.segment {
+            Segment::Network => self.network_info.format_networks(),
+            Segment::Vpn => self.network_info.format_vpn(),
+            Segment::PublicIp => abbreviate_ip(&self.public_display),
+            Segment::LocalIp => abbreviate_ip(&self.local_display),
+        };
 
-        let mut parts: Vec<Element<'_, Message>> = Vec::new();
-
-        // Abbreviate only here, for the panel. The tooltip reads the stored
-        // values directly, so it always shows the full address (3.1 + 3.2).
-        let public_text = abbreviate_ip(&self.public_display);
-        let local_text = abbreviate_ip(&self.local_display);
-
-        let show_local_first = self.config.ip_order == IpOrder::LocalThenPublic;
-
-        if show_local_first && self.config.show_local_ip {
-            let class = if self.config.local_ip_accent {
-                cosmic::theme::Text::Accent
-            } else {
-                cosmic::theme::Text::Default
-            };
-            parts.push(
-                widget::text(local_text.clone())
-                    .class(class)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .into(),
-            );
-        }
-
-        if self.config.show_public_ip {
-            let class = if self.config.public_ip_accent {
-                cosmic::theme::Text::Accent
-            } else {
-                cosmic::theme::Text::Default
-            };
-            parts.push(
-                widget::text(public_text)
-                    .class(class)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .into(),
-            );
-        }
-
-        if !show_local_first && self.config.show_local_ip {
-            let class = if self.config.local_ip_accent {
-                cosmic::theme::Text::Accent
-            } else {
-                cosmic::theme::Text::Default
-            };
-            parts.push(
-                widget::text(local_text)
-                    .class(class)
-                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                    .into(),
-            );
-        }
-
-        if parts.is_empty() {
-            None
-        } else if parts.len() == 2 {
-            Some(widget::row![parts.remove(0), widget::text("   "), parts.remove(0)].into())
-        } else {
-            Some(parts.remove(0))
-        }
+        Some(
+            widget::text(text)
+                .class(class)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .into(),
+        )
     }
 }
 
@@ -1363,5 +1299,151 @@ mod tests {
                 "{ip} -> {out}"
             );
         }
+    }
+
+    // ---- segment model (Phase 3.4) ----------------------------------------
+
+    #[test]
+    fn default_config_shows_only_public_ip() {
+        let config = NetMonitorConfig::default();
+        assert_eq!(config.segments.len(), 4);
+        let enabled: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
+        assert_eq!(enabled, vec![Segment::PublicIp]);
+    }
+
+    #[test]
+    fn default_order_is_network_vpn_public_local() {
+        let config = NetMonitorConfig::default();
+        let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(order, Segment::ALL.to_vec());
+    }
+
+    #[test]
+    fn moves_a_segment_earlier_and_later() {
+        let mut config = NetMonitorConfig::default();
+        // Move VPN (index 1) before Network (index 0) — the case the old
+        // two-group model could not express.
+        config.move_segment(Segment::Vpn, -1);
+        let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(
+            order,
+            vec![
+                Segment::Vpn,
+                Segment::Network,
+                Segment::PublicIp,
+                Segment::LocalIp
+            ]
+        );
+
+        // And back.
+        config.move_segment(Segment::Vpn, 1);
+        let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(order, Segment::ALL.to_vec());
+    }
+
+    #[test]
+    fn moves_at_the_edges_are_no_ops() {
+        let mut config = NetMonitorConfig::default();
+        let before: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+
+        config.move_segment(Segment::Network, -1); // already first
+        config.move_segment(Segment::LocalIp, 1); // already last
+        config.move_segment(Segment::Network, -100);
+        config.move_segment(Segment::LocalIp, 100);
+
+        let after: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn moving_an_absent_segment_is_a_no_op() {
+        let mut config = NetMonitorConfig {
+            segments: vec![SegmentConfig::new(Segment::PublicIp)],
+        };
+        config.validate(); // repairs to all four
+        config.move_segment(Segment::Vpn, -1);
+        assert_eq!(config.segments.len(), 4);
+    }
+
+    #[test]
+    fn validate_repairs_an_empty_list() {
+        let mut config = NetMonitorConfig { segments: vec![] };
+        config.validate();
+        let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
+        assert_eq!(order, Segment::ALL.to_vec());
+    }
+
+    #[test]
+    fn validate_drops_duplicates_keeping_the_first() {
+        let mut config = NetMonitorConfig {
+            segments: vec![
+                SegmentConfig {
+                    segment: Segment::Vpn,
+                    enabled: true,
+                    accent: true,
+                },
+                SegmentConfig {
+                    segment: Segment::Vpn,
+                    enabled: false,
+                    accent: false,
+                },
+            ],
+        };
+        config.validate();
+        let vpns: Vec<&SegmentConfig> = config
+            .segments
+            .iter()
+            .filter(|s| s.segment == Segment::Vpn)
+            .collect();
+        assert_eq!(vpns.len(), 1);
+        // The first occurrence's settings survive.
+        assert!(vpns[0].enabled);
+        assert!(vpns[0].accent);
+        // And the missing three were appended.
+        assert_eq!(config.segments.len(), 4);
+    }
+
+    #[test]
+    fn validate_preserves_custom_order_and_settings() {
+        let mut config = NetMonitorConfig {
+            segments: vec![
+                SegmentConfig {
+                    segment: Segment::LocalIp,
+                    enabled: true,
+                    accent: true,
+                },
+                SegmentConfig {
+                    segment: Segment::Network,
+                    enabled: true,
+                    accent: false,
+                },
+            ],
+        };
+        config.validate();
+        // The two the user had keep their relative order and their settings.
+        assert_eq!(config.segments[0].segment, Segment::LocalIp);
+        assert!(config.segments[0].enabled && config.segments[0].accent);
+        assert_eq!(config.segments[1].segment, Segment::Network);
+        assert!(config.segments[1].enabled && !config.segments[1].accent);
+        assert_eq!(config.segments.len(), 4);
+    }
+
+    #[test]
+    fn enabled_segments_respects_order_and_flags() {
+        let mut config = NetMonitorConfig::default();
+        for s in config.segments.iter_mut() {
+            s.enabled = true;
+        }
+        config.move_segment(Segment::LocalIp, -1); // ...PublicIp, LocalIp -> LocalIp, PublicIp
+        let enabled: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
+        assert_eq!(
+            enabled,
+            vec![
+                Segment::Network,
+                Segment::Vpn,
+                Segment::LocalIp,
+                Segment::PublicIp
+            ]
+        );
     }
 }
