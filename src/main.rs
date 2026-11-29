@@ -29,28 +29,25 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// This replaces the earlier two-group model (a network group and an IP group,
 /// swappable as wholes), which could not express "VPN before network" — the
 /// concrete gap this phase exists to close.
+///
+/// VPN is deliberately **not** a panel segment. A tunnel's state is detail, not
+/// a glance-value, so it lives in the tooltip only; the panel carries Network,
+/// PublicIp and LocalIp. See `format_tooltip`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Segment {
     Network,
-    Vpn,
     PublicIp,
     LocalIp,
 }
 
 impl Segment {
     /// Every segment, in the default order.
-    pub const ALL: [Segment; 4] = [
-        Segment::Network,
-        Segment::Vpn,
-        Segment::PublicIp,
-        Segment::LocalIp,
-    ];
+    pub const ALL: [Segment; 3] = [Segment::Network, Segment::PublicIp, Segment::LocalIp];
 
     /// Short human-readable name, for the settings UI.
     pub fn label(self) -> &'static str {
         match self {
             Segment::Network => "Network",
-            Segment::Vpn => "VPN",
             Segment::PublicIp => "Public IP",
             Segment::LocalIp => "Local IP",
         }
@@ -110,10 +107,10 @@ impl SegmentConfig {
 /// defaults were also the previous defaults, this only affects someone who had
 /// customised, and they can re-apply their choices once.
 #[derive(Debug, Clone, CosmicConfigEntry, PartialEq, Serialize, Deserialize)]
-#[version = 3]
+#[version = 4]
 pub struct NetMonitorConfig {
     /// Segments in display order. `validate` guarantees this holds each of the
-    /// four segments exactly once.
+    /// three segments exactly once.
     pub segments: Vec<SegmentConfig>,
 
     /// Text placed between adjacent panel items (Phase 3.5).
@@ -123,10 +120,6 @@ pub struct NetMonitorConfig {
     /// Shown for the network element when there is no connection.
     #[serde(default = "default_offline_text")]
     pub offline_text: String,
-
-    /// Shown for the VPN element when no tunnel is up.
-    #[serde(default = "default_vpn_idle_text")]
-    pub vpn_idle_text: String,
 }
 
 fn default_separator() -> String {
@@ -140,10 +133,6 @@ fn default_offline_text() -> String {
     "Offline".to_string()
 }
 
-fn default_vpn_idle_text() -> String {
-    "•".to_string()
-}
-
 impl Default for NetMonitorConfig {
     fn default() -> Self {
         Self {
@@ -154,7 +143,6 @@ impl Default for NetMonitorConfig {
                 .collect(),
             separator: default_separator(),
             offline_text: default_offline_text(),
-            vpn_idle_text: default_vpn_idle_text(),
         }
     }
 }
@@ -299,14 +287,16 @@ impl NetworkInfo {
             None => lines.push("Default route: —".to_string()),
         }
 
+        lines.push(format!("Public IP: {public_ip}"));
+        lines.push(format!("Local IP: {local_ip}"));
+
+        // VPN last: it is the least glanceable detail, and keeping it below the
+        // addresses means the common lines never move as tunnels come and go.
         if self.vpn_tunnels.is_empty() {
             lines.push("VPN: none".to_string());
         } else {
             lines.push(format!("VPN: {}", self.vpn_tunnels.join(", ")));
         }
-
-        lines.push(format!("Public IP: {public_ip}"));
-        lines.push(format!("Local IP: {local_ip}"));
 
         lines.join("\n")
     }
@@ -354,14 +344,6 @@ impl NetworkInfo {
             // the widgets; 3.4 collapsed the widget copies, so this is now the
             // only inner separator.)
             (false, false) => format!("{wifi_part} {eth_part}"),
-        }
-    }
-
-    pub fn format_vpn(&self, idle_text: &str) -> String {
-        if self.vpn_tunnels.is_empty() {
-            idle_text.to_string()
-        } else {
-            self.vpn_tunnels.join(" ")
         }
     }
 }
@@ -524,9 +506,8 @@ impl cosmic::Application for Window {
                 .iter()
                 .any(|s| s.segment == seg && s.enabled)
         };
-        let (want_network, want_vpn, want_public_ip, want_local_ip) = (
+        let (want_network, want_public_ip, want_local_ip) = (
             enabled(Segment::Network),
-            enabled(Segment::Vpn),
             enabled(Segment::PublicIp),
             enabled(Segment::LocalIp),
         );
@@ -566,11 +547,6 @@ impl cosmic::Application for Window {
         if want_local_ip {
             initial_tasks.push(cosmic::Task::perform(fetch_local_ip(), |ip| {
                 cosmic::Action::App(Message::UpdateLocalIp(ip))
-            }));
-        }
-        if want_vpn {
-            initial_tasks.push(cosmic::Task::perform(async { is_vpn_active() }, |active| {
-                cosmic::Action::App(Message::UpdateVpnActive(active))
             }));
         }
 
@@ -781,7 +757,12 @@ impl cosmic::Application for Window {
                 .any(|s| s.segment == seg && s.enabled)
         };
 
-        if enabled(Segment::Network) || enabled(Segment::Vpn) {
+        // The network refresh also drives VPN state: `vpn_active` flips trigger a
+        // refetch, and the tooltip renders `vpn_tunnels`. So it is gated on
+        // Network alone now that VPN is not a panel segment — but note the
+        // tooltip's VPN line is only as fresh as this subscription, which is why
+        // it stays gated on Network rather than on nothing.
+        if enabled(Segment::Network) {
             subscriptions.push(Subscription::run(|| {
                 cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
                     let mut interval = time::interval(NETWORK_REFRESH_INTERVAL);
@@ -1045,7 +1026,6 @@ impl Window {
         // values (3.1 + 3.2).
         let text = match seg.segment {
             Segment::Network => self.network_info.format_networks(&self.config.offline_text),
-            Segment::Vpn => self.network_info.format_vpn(&self.config.vpn_idle_text),
             Segment::PublicIp => abbreviate_ip(&self.public_display),
             Segment::LocalIp => abbreviate_ip(&self.local_display),
         };
@@ -1281,7 +1261,6 @@ mod tests {
         };
         assert!(info.is_offline());
         assert_eq!(info.format_networks("Offline"), "Offline");
-        assert_eq!(info.format_vpn("•"), "•");
     }
 
     #[test]
@@ -1307,17 +1286,6 @@ mod tests {
         };
         // Two connections -> the default one is marked with `*`.
         assert_eq!(info.format_networks("Offline"), "Home* Wired connection 1");
-    }
-
-    #[test]
-    fn formats_vpn_tunnels() {
-        let info = NetworkInfo {
-            wifi_networks: vec![],
-            ethernet_interfaces: vec![],
-            vpn_tunnels: vec!["wg0".to_string(), "tun0".to_string()],
-            default_interface: None,
-        };
-        assert_eq!(info.format_vpn("•"), "wg0 tun0");
     }
 
     // ---- tooltip (Phase 3.2) ----------------------------------------------
@@ -1435,13 +1403,13 @@ mod tests {
     #[test]
     fn default_config_shows_only_public_ip() {
         let config = NetMonitorConfig::default();
-        assert_eq!(config.segments.len(), 4);
+        assert_eq!(config.segments.len(), 3);
         let enabled: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
         assert_eq!(enabled, vec![Segment::PublicIp]);
     }
 
     #[test]
-    fn default_order_is_network_vpn_public_local() {
+    fn default_order_is_network_public_local() {
         let config = NetMonitorConfig::default();
         let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
         assert_eq!(order, Segment::ALL.to_vec());
@@ -1450,23 +1418,13 @@ mod tests {
     #[test]
     fn reorder_applies_a_dragged_order() {
         let mut config = NetMonitorConfig::default();
-        // Drag VPN to the front — the case the old two-group model could not
-        // express, and now the only way ordering changes.
-        config.reorder_segments(&[
-            Segment::Vpn,
-            Segment::Network,
-            Segment::PublicIp,
-            Segment::LocalIp,
-        ]);
+        // Drag Local IP to the front — the case the old two-group model could
+        // not express, and now the only way ordering changes.
+        config.reorder_segments(&[Segment::LocalIp, Segment::Network, Segment::PublicIp]);
         let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
         assert_eq!(
             order,
-            vec![
-                Segment::Vpn,
-                Segment::Network,
-                Segment::PublicIp,
-                Segment::LocalIp
-            ]
+            vec![Segment::LocalIp, Segment::Network, Segment::PublicIp]
         );
     }
 
@@ -1480,12 +1438,7 @@ mod tests {
                 s.accent = true;
             }
         }
-        config.reorder_segments(&[
-            Segment::LocalIp,
-            Segment::Network,
-            Segment::Vpn,
-            Segment::PublicIp,
-        ]);
+        config.reorder_segments(&[Segment::LocalIp, Segment::Network, Segment::PublicIp]);
         let local = config
             .segments
             .iter()
@@ -1504,22 +1457,19 @@ mod tests {
         let mut config = NetMonitorConfig::default();
         config.reorder_segments(&[Segment::LocalIp]);
         let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
-        assert_eq!(order.len(), 4);
+        assert_eq!(order.len(), 3);
         assert_eq!(order[0], Segment::LocalIp);
         // The rest keep their previous relative order.
-        assert_eq!(
-            &order[1..],
-            &[Segment::Network, Segment::Vpn, Segment::PublicIp]
-        );
+        assert_eq!(&order[1..], &[Segment::Network, Segment::PublicIp]);
     }
 
     #[test]
     fn reorder_ignores_duplicates_in_the_incoming_order() {
         let mut config = NetMonitorConfig::default();
-        config.reorder_segments(&[Segment::Vpn, Segment::Vpn, Segment::Network]);
+        config.reorder_segments(&[Segment::LocalIp, Segment::LocalIp, Segment::Network]);
         let order: Vec<Segment> = config.segments.iter().map(|s| s.segment).collect();
-        assert_eq!(order.len(), 4);
-        assert_eq!(order[0], Segment::Vpn);
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[0], Segment::LocalIp);
         assert_eq!(order[1], Segment::Network);
     }
 
@@ -1550,13 +1500,13 @@ mod tests {
         let mut config = NetMonitorConfig {
             segments: vec![
                 SegmentConfig {
-                    segment: Segment::Vpn,
+                    segment: Segment::LocalIp,
                     enabled: true,
                     accent: true,
                     label: String::new(),
                 },
                 SegmentConfig {
-                    segment: Segment::Vpn,
+                    segment: Segment::LocalIp,
                     enabled: false,
                     accent: false,
                     label: String::new(),
@@ -1565,17 +1515,17 @@ mod tests {
             ..Default::default()
         };
         config.validate();
-        let vpns: Vec<&SegmentConfig> = config
+        let locals: Vec<&SegmentConfig> = config
             .segments
             .iter()
-            .filter(|s| s.segment == Segment::Vpn)
+            .filter(|s| s.segment == Segment::LocalIp)
             .collect();
-        assert_eq!(vpns.len(), 1);
+        assert_eq!(locals.len(), 1);
         // The first occurrence's settings survive.
-        assert!(vpns[0].enabled);
-        assert!(vpns[0].accent);
-        // And the missing three were appended.
-        assert_eq!(config.segments.len(), 4);
+        assert!(locals[0].enabled);
+        assert!(locals[0].accent);
+        // And the missing two were appended.
+        assert_eq!(config.segments.len(), 3);
     }
 
     #[test]
@@ -1603,7 +1553,7 @@ mod tests {
         assert!(config.segments[0].enabled && config.segments[0].accent);
         assert_eq!(config.segments[1].segment, Segment::Network);
         assert!(config.segments[1].enabled && !config.segments[1].accent);
-        assert_eq!(config.segments.len(), 4);
+        assert_eq!(config.segments.len(), 3);
     }
 
     #[test]
@@ -1613,21 +1563,11 @@ mod tests {
             s.enabled = true;
         }
         // Put LocalIp before PublicIp by reordering.
-        config.reorder_segments(&[
-            Segment::Network,
-            Segment::Vpn,
-            Segment::LocalIp,
-            Segment::PublicIp,
-        ]);
+        config.reorder_segments(&[Segment::Network, Segment::LocalIp, Segment::PublicIp]);
         let enabled: Vec<Segment> = config.enabled_segments().map(|s| s.segment).collect();
         assert_eq!(
             enabled,
-            vec![
-                Segment::Network,
-                Segment::Vpn,
-                Segment::LocalIp,
-                Segment::PublicIp
-            ]
+            vec![Segment::Network, Segment::LocalIp, Segment::PublicIp]
         );
     }
 
@@ -1637,11 +1577,10 @@ mod tests {
     fn default_text_values() {
         let config = NetMonitorConfig::default();
         // Separator defaults to empty: accent colours distinguish the items
-        // and a separator costs width. The other two keep the values the applet
+        // and a separator costs width. The other keeps the value the applet
         // always used.
         assert_eq!(config.separator, "");
         assert_eq!(config.offline_text, "Offline");
-        assert_eq!(config.vpn_idle_text, "•");
     }
 
     #[test]
@@ -1653,18 +1592,6 @@ mod tests {
             default_interface: None,
         };
         assert_eq!(info.format_networks("Sin conexión"), "Sin conexión");
-    }
-
-    #[test]
-    fn vpn_idle_text_is_configurable() {
-        let info = NetworkInfo {
-            wifi_networks: vec![],
-            ethernet_interfaces: vec![],
-            vpn_tunnels: vec![],
-            default_interface: None,
-        };
-        assert_eq!(info.format_vpn("—"), "—");
-        assert_eq!(info.format_vpn(""), "");
     }
 
     #[test]
@@ -1692,9 +1619,9 @@ mod tests {
 
     #[test]
     fn segment_label_override_falls_back_when_empty() {
-        let mut seg = SegmentConfig::new(Segment::Vpn);
+        let mut seg = SegmentConfig::new(Segment::LocalIp);
         // Empty means "use the built-in label".
-        assert_eq!(seg.display_label(), "VPN");
+        assert_eq!(seg.display_label(), "Local IP");
         // A non-empty override wins.
         seg.label = "Tunnel".to_string();
         assert_eq!(seg.display_label(), "Tunnel");

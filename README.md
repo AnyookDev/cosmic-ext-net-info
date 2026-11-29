@@ -1,8 +1,8 @@
 # Network Info
 
 A [COSMIC](https://system76.com/cosmic) panel applet that shows your network
-connection, VPN tunnel state, public IP address, and local IP address, so you
-can glance at the panel and confirm what you are on.
+connection, public IP address, and local IP address, so you can glance at the
+panel and confirm what you are on. VPN tunnel state is shown in the tooltip.
 
 Written for people who switch between WiFi, wired Ethernet, and VPN tunnels
 through the day.
@@ -10,9 +10,10 @@ through the day.
 ## Features
 
 - WiFi and Ethernet connection display, with a `*` marker on the default route
-- VPN tunnel detection (WireGuard, OpenVPN, and anything else with a netdev)
 - Public IP address, fetched over HTTPS with a fallback endpoint
 - Local IP address
+- VPN tunnel detection (WireGuard, OpenVPN, and anything else with a netdev),
+  reported in the tooltip
 - Per-element visibility toggles, accent colours, and drag-to-reorder
 - Sensible defaults; the rest is configurable via the config files (below)
 
@@ -98,11 +99,11 @@ key**, not a single file — each key is pretty-printed RON in its own
 extensionless file:
 
 ```
-~/.config/cosmic/io.github.AnyookDev.cosmic-ext-net-info/v3/<field_name>
+~/.config/cosmic/io.github.AnyookDev.cosmic-ext-net-info/v4/<field_name>
 ```
 
 For example, to change the text shown when there is no connection, edit
-`.../v3/offline_text` and set it to `"No connection"`.
+`.../v4/offline_text` and set it to `"No connection"`.
 
 Available keys:
 
@@ -111,19 +112,22 @@ Available keys:
 | `segments` | list | see below | The panel elements, **in display order** |
 | `separator` | string | `""` (none) | Text between adjacent panel items |
 | `offline_text` | string | `"Offline"` | Shown when there is no connection |
-| `vpn_idle_text` | string | `"•"` | Shown when no tunnel is up |
 
 Each entry in `segments` has:
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `segment` | enum | `Network`, `Vpn`, `PublicIp`, or `LocalIp` |
+| `segment` | enum | `Network`, `PublicIp`, or `LocalIp` |
 | `enabled` | bool | Whether it appears in the panel |
 | `accent` | bool | Whether it is accent-coloured |
 | `label` | string | Optional override; empty uses the built-in name |
 
 The **order of `segments` is the order they appear in the panel**. The default
-is `Network, Vpn, PublicIp, LocalIp` with only `PublicIp` enabled.
+is `Network, PublicIp, LocalIp` with only `PublicIp` enabled.
+
+**VPN is not a panel element.** Its state is detail rather than a glance-value,
+so it appears only in the applet's tooltip, listed last below the IP addresses.
+There is no VPN entry to enable, disable, reorder, or recolour.
 
 A malformed `segments` list is repaired on load rather than rejected:
 duplicates are dropped (keeping the first), and any missing segment is appended
@@ -131,10 +135,11 @@ with defaults — so a hand-edited file cannot leave the panel in a broken state
 
 ### Version note
 
-The schema is at `v3`. The `v2` layout used separate `show_*` and `*_accent`
-booleans and could not express a free ordering; **v2 settings are not migrated**,
-so a customised v2 configuration returns to defaults once. The defaults did not
-change, so most users will notice nothing.
+The schema is at `v4`. `v4` removed `Vpn` from `segments` and dropped the
+`vpn_idle_text` key, since VPN moved to the tooltip; a `v3` configuration is not
+migrated and returns to defaults once. The `v2` layout used separate `show_*`
+and `*_accent` booleans and could not express a free ordering; it is likewise
+not migrated.
 
 ## How it works
 
