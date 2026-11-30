@@ -502,12 +502,53 @@ fn item_outline(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style
     }
 }
 
+/// Text shown when an IP could not be determined.
+const IP_UNAVAILABLE_TEXT: &str = "—";
+
+/// Where an IP address display stands. Replaces the old scheme of storing the
+/// placeholder *as the value* (`"Loading..."`, `"Offline"`, `"No Network"`), which
+/// had two problems: code had to compare against magic strings to tell a real
+/// address from a placeholder, and the placeholders were wrong. A public-IP fetch
+/// fails with a perfectly working network (broken DNS, split tunnel, rate limit),
+/// so "Offline" told the user something false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpState {
+    /// No result yet.
+    Loading,
+    Ready(String),
+    /// The lookup failed. Deliberately says nothing about *why*: the Network
+    /// segment is what reports whether there is a connection.
+    Unavailable,
+}
+
+impl IpState {
+    fn from_fetch(result: Option<String>) -> Self {
+        result.map_or(IpState::Unavailable, IpState::Ready)
+    }
+
+    /// The text to show, for the panel and the popup.
+    fn display(&self) -> &str {
+        match self {
+            IpState::Loading => "Loading...",
+            IpState::Ready(ip) => ip,
+            IpState::Unavailable => IP_UNAVAILABLE_TEXT,
+        }
+    }
+}
+
+/// Whether a change of local address means the public address may have changed.
+/// Regaining an address after having none counts, as does losing it. The first
+/// result after startup does not: `Loading` is not an address that went away.
+fn local_ip_change_needs_refresh(old: &IpState, new: &IpState) -> bool {
+    old != new && *old != IpState::Loading
+}
+
 /// The full address remains available in the popup's "Current" section, which is why this
 /// is applied at render time rather than to the stored value.
 fn abbreviate_ip(ip: &str) -> String {
     // Anything that parses as IPv4 is short enough to show whole. Non-IP
-    // placeholder strings ("Loading...", "Offline", "No Network") are also
-    // returned as-is unless over the limit.
+    // placeholder text ("Loading...", "—") is also returned as-is unless over
+    // the limit.
     if ip.parse::<std::net::Ipv4Addr>().is_ok() {
         return ip.to_string();
     }
@@ -531,8 +572,8 @@ pub struct Window {
     config: NetMonitorConfig,
     network_info: NetworkInfo,
     last_network_refresh: Instant,
-    public_display: String,
-    local_display: String,
+    public_display: IpState,
+    local_display: IpState,
     last_ip_refresh: Instant,
     /// When the in-flight public-IP fetch started, or `None` if none is running.
     /// Replaces a bare `refresh_in_progress` bool that could wedge permanently if
@@ -561,12 +602,12 @@ pub enum Message {
     RefreshNetwork,
     RefreshIp,
     UpdateNetworkInfo(NetworkInfo),
-    UpdatePublicIp(String),
-    UpdateLocalIp(String),
+    /// `None` means the lookup failed.
+    UpdatePublicIp(Option<String>),
+    UpdateLocalIp(Option<String>),
     UpdateVpnActive(bool),
     ProcessVpnAndIp {
-        old_ip: String,
-        new_ip: String,
+        old_ip: IpState,
         vpn_active: bool,
     },
 }
@@ -631,8 +672,8 @@ impl cosmic::Application for Window {
             // few milliseconds later, which is redundant work and (before the
             // rate had a minimum interval) produced a bogus 0 B/s.
             last_network_refresh: Instant::now(),
-            public_display: "Loading...".to_string(),
-            local_display: "Loading...".to_string(),
+            public_display: IpState::Loading,
+            local_display: IpState::Loading,
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
             ip_fetch_started: None,
             vpn_active: false,
@@ -843,7 +884,7 @@ impl cosmic::Application for Window {
         let mut current = widget::Column::new().spacing(spacing.space_xxs);
         for line in self
             .network_info
-            .format_current(&self.public_display, &self.local_display)
+            .format_current(self.public_display.display(), self.local_display.display())
             .lines()
         {
             if line == CURRENT_DIVIDER {
@@ -1018,38 +1059,33 @@ impl cosmic::Application for Window {
                     });
                 }
             }
-            Message::UpdatePublicIp(ip) => {
-                self.public_display = ip;
+            Message::UpdatePublicIp(result) => {
+                self.public_display = IpState::from_fetch(result);
                 self.end_ip_fetch();
             }
-            Message::UpdateLocalIp(ip) => {
+            Message::UpdateLocalIp(result) => {
                 let old_ip = self.local_display.clone();
-                self.local_display = ip.clone();
+                self.local_display = IpState::from_fetch(result);
 
                 return cosmic::Task::perform(
                     async move {
                         let vpn_active = is_vpn_active();
-                        (old_ip, ip, vpn_active)
+                        (old_ip, vpn_active)
                     },
-                    |(old_ip, new_ip, vpn_active)| {
-                        cosmic::Action::App(Message::ProcessVpnAndIp {
-                            old_ip,
-                            new_ip,
-                            vpn_active,
-                        })
+                    |(old_ip, vpn_active)| {
+                        cosmic::Action::App(Message::ProcessVpnAndIp { old_ip, vpn_active })
                     },
                 );
             }
-            Message::ProcessVpnAndIp {
-                old_ip,
-                new_ip: _,
-                vpn_active,
-            } => {
+            Message::ProcessVpnAndIp { old_ip, vpn_active } => {
                 let vpn_state_changed = vpn_active != self.vpn_active;
                 self.vpn_active = vpn_active;
 
-                let should_refresh =
-                    (old_ip != self.local_display && old_ip != "Loading...") || vpn_state_changed;
+                // A change of local address (including regaining one after having
+                // none) means the public address may have changed too. The first
+                // result after startup is not a change, so `Loading` is excluded.
+                let should_refresh = local_ip_change_needs_refresh(&old_ip, &self.local_display)
+                    || vpn_state_changed;
 
                 if vpn_state_changed {
                     let mut tasks = vec![cosmic::Task::perform(fetch_network_info(), |info| {
@@ -1143,8 +1179,8 @@ impl Window {
         // values (3.1 + 3.2).
         let text = match seg.segment {
             Segment::Network => self.network_info.format_networks(&self.config.offline_text),
-            Segment::PublicIp => abbreviate_ip(&self.public_display),
-            Segment::LocalIp => abbreviate_ip(&self.local_display),
+            Segment::PublicIp => abbreviate_ip(self.public_display.display()),
+            Segment::LocalIp => abbreviate_ip(self.local_display.display()),
         };
 
         Some(widget::text(text).class(class).into())
@@ -1237,23 +1273,17 @@ fn get_default_interface_ip() -> Result<String, Error> {
     Ok(ip.to_string())
 }
 
-async fn fetch_public_ip() -> String {
+/// The public IP, trying deSEC then Mullvad. `None` if both fail.
+async fn fetch_public_ip() -> Option<String> {
     match fetch_desec_ip().await {
-        Ok(ip) => return ip,
-        Err(_) => {}
-    }
-
-    match fetch_mullvad_ip().await {
-        Ok(ip) => ip,
-        Err(_) => "Offline".to_string(),
+        Ok(ip) => Some(ip),
+        Err(_) => fetch_mullvad_ip().await.ok(),
     }
 }
 
-async fn fetch_local_ip() -> String {
-    match get_default_interface_ip() {
-        Ok(ip) => ip,
-        Err(_) => "No Network".to_string(),
-    }
+/// The local IP of the default-route interface. `None` if there is none.
+async fn fetch_local_ip() -> Option<String> {
+    get_default_interface_ip().ok()
 }
 
 /// Whether any VPN tunnel is currently up (sysfs, no subprocess).
@@ -1461,11 +1491,75 @@ mod tests {
             vpn_stats: vec![],
             default_interface: None,
         };
-        let tip = info.format_current("Offline", "No Network");
+        let tip = info.format_current(IP_UNAVAILABLE_TEXT, IP_UNAVAILABLE_TEXT);
         assert!(tip.contains("WiFi: —"), "{tip}");
         assert!(tip.contains("Ethernet: —"), "{tip}");
         assert!(tip.contains("Default route: —"), "{tip}");
         assert!(tip.contains("VPN: none"), "{tip}");
+    }
+
+    // ---- IP state (Phase 5.4) ---------------------------------------------
+
+    #[test]
+    fn ip_state_displays_each_case() {
+        assert_eq!(IpState::Loading.display(), "Loading...");
+        assert_eq!(
+            IpState::Ready("203.0.113.7".into()).display(),
+            "203.0.113.7"
+        );
+        assert_eq!(IpState::Unavailable.display(), "—");
+    }
+
+    #[test]
+    fn a_failed_fetch_is_unavailable_not_offline() {
+        // The public-IP lookup fails with a working network (broken DNS, split
+        // tunnel, rate limit), so it must not claim the network is down.
+        assert_eq!(IpState::from_fetch(None), IpState::Unavailable);
+        for text in [IpState::Unavailable.display(), IpState::Loading.display()] {
+            assert!(!text.contains("Offline"), "{text}");
+            assert!(!text.contains("No Network"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_successful_fetch_is_ready() {
+        assert_eq!(
+            IpState::from_fetch(Some("10.0.0.2".into())),
+            IpState::Ready("10.0.0.2".into())
+        );
+    }
+
+    #[test]
+    fn a_real_address_can_never_be_mistaken_for_a_placeholder() {
+        // The old scheme compared against the string "Loading...", so a value
+        // that happened to equal it was indistinguishable. A typed state cannot be.
+        assert_ne!(IpState::Ready("Loading...".into()), IpState::Loading);
+        assert_ne!(IpState::Ready("—".into()), IpState::Unavailable);
+    }
+
+    #[test]
+    fn regaining_an_address_counts_as_a_change() {
+        // ProcessVpnAndIp refetches the public IP when the local address changes,
+        // except for the first result after startup. Coming back from "none" to a
+        // real address is a genuine change and must trigger it.
+        let refreshes = local_ip_change_needs_refresh;
+        let none = IpState::Unavailable;
+        let addr = IpState::Ready("192.168.1.5".into());
+        assert!(refreshes(&none, &addr), "reconnecting");
+        assert!(refreshes(&addr, &none), "losing the address");
+        assert!(
+            refreshes(&addr, &IpState::Ready("192.168.1.9".into())),
+            "new address"
+        );
+        assert!(!refreshes(&addr, &addr), "unchanged");
+        assert!(
+            !refreshes(&IpState::Loading, &addr),
+            "first result after startup"
+        );
+        assert!(
+            !refreshes(&IpState::Loading, &none),
+            "first result, no address"
+        );
     }
 
     // ---- VPN transfer (Phase 4) -------------------------------------------
@@ -1730,8 +1824,8 @@ mod tests {
 
     #[test]
     fn leaves_placeholder_strings_untouched() {
-        // "Loading...", "Offline", "No Network" are not IPs and are short.
-        for s in ["Loading...", "Offline", "No Network"] {
+        // "Loading..." and the unavailable dash are not IPs and are short.
+        for s in ["Loading...", IP_UNAVAILABLE_TEXT] {
             assert_eq!(abbreviate_ip(s), s);
         }
     }
