@@ -1247,9 +1247,32 @@ async fn fetch_local_ip() -> Option<String> {
     get_default_interface_ip().ok()
 }
 
-/// The shared HTTP client. Building one per lookup discarded the connection pool,
-/// the TLS configuration and the resolver state every 30 s; reusing one lets
-/// repeat lookups keep their connection.
+/// The configuration of the shared HTTP client, separate from `http_client` so a
+/// test can build exactly this client (plus `no_proxy`) against a local server.
+///
+/// `pool_max_idle_per_host(0)` turns connection reuse off, deliberately. Both
+/// lookup endpoints speak HTTP/2, and a timed-out HTTP/2 request resets its
+/// stream but leaves the *connection* pooled. After a network switch (say one
+/// WiFi network to another) the pooled connection is bound to an address that
+/// no longer exists. It never errors; every later lookup is queued onto it and
+/// times out, and with both endpoints pooled the fallback has nowhere to go, so
+/// the Public IP segment sat on `—` until the kernel gave up on the socket, about
+/// 15 minutes later. Nothing in the applet's own timeouts or refetch triggers can
+/// help, because a refetch reuses the same dead connection.
+///
+/// A fresh connection per lookup binds to whatever address is current. At one
+/// lookup per 30 s the lost reuse costs one TLS handshake, which is what
+/// v0.1.0 paid on every lookup. The client itself is still shared, so the TLS
+/// configuration and resolver state are still built once.
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(PUBLIC_IP_REQUEST_TIMEOUT)
+        .pool_max_idle_per_host(0)
+}
+
+/// The shared HTTP client. Building one per lookup discarded the TLS
+/// configuration and the resolver state every 30 s; reusing one builds them once.
+/// Connections are *not* reused; see `client_builder`.
 ///
 /// Built lazily, and a failed build is *not* cached: it is retried on the next
 /// lookup, so a transient failure cannot disable public-IP lookups for the life
@@ -1259,10 +1282,7 @@ fn http_client() -> Option<&'static reqwest::Client> {
     if let Some(client) = CLIENT.get() {
         return Some(client);
     }
-    let client = reqwest::Client::builder()
-        .timeout(PUBLIC_IP_REQUEST_TIMEOUT)
-        .build()
-        .ok()?;
+    let client = client_builder().build().ok()?;
     Some(CLIENT.get_or_init(|| client))
 }
 
@@ -1528,6 +1548,72 @@ mod tests {
         assert!(
             std::ptr::eq(a, b),
             "second call must return the same client"
+        );
+    }
+
+    #[test]
+    fn the_client_opens_a_new_connection_for_every_lookup() {
+        // Regression for the Public IP segment sticking on "—" after a network
+        // switch: a pooled connection outlived the network it was made on and
+        // swallowed every later lookup. A local keep-alive server counts the
+        // connections it accepts; with pooling on, two sequential requests share
+        // one, and with it off they take two. Uses the real `client_builder`,
+        // with only `no_proxy` added so a proxy variable in the environment
+        // cannot divert loopback traffic.
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    // HTTP/1.1 keep-alive: answer each request on this connection
+                    // until the client closes it.
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    loop {
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) if line == "\r\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n203.0.113.7\n";
+                        if stream.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = client_builder().no_proxy().build().expect("client builds");
+        let url = format!("http://127.0.0.1:{port}/");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for _ in 0..2 {
+                let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+                assert_eq!(parse_ip_response(&body), Some("203.0.113.7".to_string()));
+            }
+        });
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "each lookup must open its own connection"
         );
     }
 
