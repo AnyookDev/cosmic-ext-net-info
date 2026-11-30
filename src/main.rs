@@ -1273,12 +1273,20 @@ fn get_default_interface_ip() -> Result<String, Error> {
     Ok(ip.to_string())
 }
 
-/// The public IP, trying deSEC then Mullvad. `None` if both fail.
+/// Endpoints that return the caller's public IP as plain text, tried in order.
+const PUBLIC_IP_ENDPOINTS: [&str; 2] = ["https://checkip.dedyn.io/", "https://am.i.mullvad.net/ip"];
+
+/// Per-request timeout for a public-IP lookup.
+const PUBLIC_IP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The public IP, trying each endpoint in order. `None` if all fail.
 async fn fetch_public_ip() -> Option<String> {
-    match fetch_desec_ip().await {
-        Ok(ip) => Some(ip),
-        Err(_) => fetch_mullvad_ip().await.ok(),
+    for url in PUBLIC_IP_ENDPOINTS {
+        if let Ok(ip) = fetch_ip_from(url).await {
+            return Some(ip);
+        }
     }
+    None
 }
 
 /// The local IP of the default-route interface. `None` if there is none.
@@ -1291,47 +1299,37 @@ fn is_vpn_active() -> bool {
     !net::vpn_tunnels().is_empty()
 }
 
-async fn fetch_desec_ip() -> Result<String, &'static str> {
+/// The shared HTTP client. Building one per lookup discarded the connection pool,
+/// the TLS configuration and the resolver state every 30 s; reusing one lets
+/// repeat lookups keep their connection.
+///
+/// Built lazily, and a failed build is *not* cached: it is retried on the next
+/// lookup, so a transient failure cannot disable public-IP lookups for the life
+/// of the process.
+fn http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Some(client);
+    }
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(PUBLIC_IP_REQUEST_TIMEOUT)
         .build()
-        .map_err(|_| "Client build failed")?;
-
-    let response = client
-        .get("https://checkip.dedyn.io/")
-        .send()
-        .await
-        .map_err(|_| "Request failed")?;
-
-    if response.status() == 429 {
-        return Err("Rate limited");
-    }
-
-    if !response.status().is_success() {
-        return Err("HTTP error");
-    }
-
-    let text = response.text().await.map_err(|_| "Read failed")?;
-    let ip = text.trim();
-
-    if ip.parse::<IpAddr>().is_ok() {
-        Ok(ip.to_string())
-    } else {
-        Err("Invalid IP")
-    }
+        .ok()?;
+    Some(CLIENT.get_or_init(|| client))
 }
 
-async fn fetch_mullvad_ip() -> Result<String, &'static str> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|_| "Client build failed")?;
+/// Accept an endpoint's response body only if it is exactly an IP address.
+/// Anything else (an HTML error page, a captive portal, an empty body) is
+/// rejected so it can never be displayed as though it were the address.
+fn parse_ip_response(body: &str) -> Option<String> {
+    let ip = body.trim();
+    ip.parse::<IpAddr>().ok().map(|_| ip.to_string())
+}
 
-    let response = client
-        .get("https://am.i.mullvad.net/ip")
-        .send()
-        .await
-        .map_err(|_| "Request failed")?;
+async fn fetch_ip_from(url: &str) -> Result<String, &'static str> {
+    let client = http_client().ok_or("Client build failed")?;
+
+    let response = client.get(url).send().await.map_err(|_| "Request failed")?;
 
     if response.status() == 429 {
         return Err("Rate limited");
@@ -1342,13 +1340,7 @@ async fn fetch_mullvad_ip() -> Result<String, &'static str> {
     }
 
     let text = response.text().await.map_err(|_| "Read failed")?;
-    let ip = text.trim();
-
-    if ip.parse::<IpAddr>().is_ok() {
-        Ok(ip.to_string())
-    } else {
-        Err("Invalid IP")
-    }
+    parse_ip_response(&text).ok_or("Invalid IP")
 }
 
 fn main() -> cosmic::iced::Result {
@@ -1496,6 +1488,69 @@ mod tests {
         assert!(tip.contains("Ethernet: —"), "{tip}");
         assert!(tip.contains("Default route: —"), "{tip}");
         assert!(tip.contains("VPN: none"), "{tip}");
+    }
+
+    // ---- public IP response parsing (Phase 5.2) ---------------------------
+
+    #[test]
+    fn accepts_a_bare_ip_response() {
+        assert_eq!(
+            parse_ip_response("203.0.113.7"),
+            Some("203.0.113.7".to_string())
+        );
+        assert_eq!(
+            parse_ip_response("2001:db8::1"),
+            Some("2001:db8::1".to_string())
+        );
+    }
+
+    #[test]
+    fn trims_the_trailing_newline_endpoints_send() {
+        assert_eq!(
+            parse_ip_response("203.0.113.7\n"),
+            Some("203.0.113.7".to_string())
+        );
+        assert_eq!(
+            parse_ip_response("  203.0.113.7 \r\n"),
+            Some("203.0.113.7".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_anything_that_is_not_exactly_an_ip() {
+        // A captive portal or error page must never be shown as the address.
+        for body in [
+            "",
+            "   ",
+            "<html>Sign in to continue</html>",
+            "Too Many Requests",
+            "203.0.113.7 and more",
+            "203.0.113.7\n203.0.113.8",
+            "999.1.1.1",
+            "203.0.113.7:80",
+        ] {
+            assert_eq!(parse_ip_response(body), None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_fallback_order_is_desec_then_mullvad() {
+        assert_eq!(PUBLIC_IP_ENDPOINTS.len(), 2);
+        assert!(PUBLIC_IP_ENDPOINTS[0].contains("dedyn.io"));
+        assert!(PUBLIC_IP_ENDPOINTS[1].contains("mullvad.net"));
+        assert!(PUBLIC_IP_ENDPOINTS
+            .iter()
+            .all(|u| u.starts_with("https://")));
+    }
+
+    #[test]
+    fn the_shared_client_is_built_once_and_reused() {
+        let a = http_client().expect("client builds");
+        let b = http_client().expect("client builds");
+        assert!(
+            std::ptr::eq(a, b),
+            "second call must return the same client"
+        );
     }
 
     // ---- IP state (Phase 5.4) ---------------------------------------------
