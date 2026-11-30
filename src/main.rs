@@ -31,8 +31,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// concrete gap this phase exists to close.
 ///
 /// VPN is deliberately **not** a panel segment. A tunnel's state is detail, not
-/// a glance-value, so it lives in the tooltip only; the panel carries Network,
-/// PublicIp and LocalIp. See `format_tooltip`.
+/// a glance-value, so it lives in the popup's "Current" section only; the panel
+/// carries Network, PublicIp and LocalIp. See `format_current`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Segment {
     Network,
@@ -249,11 +249,102 @@ fn validate_device_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
+/// What the popup shows about one live VPN tunnel (Phase 4).
+///
+/// Deliberately vendor-neutral: everything here comes from the interface itself
+/// (sysfs counters, `getifaddrs`), so it works for any tunnel the detection
+/// finds, whether wg-quick, NetworkManager-managed, or OpenVPN.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TunnelStats {
+    pub name: String,
+    /// Cumulative `(rx, tx)` bytes since the interface came up. `None` if the
+    /// counters could not be read — which is not the same as `Some((0, 0))`, an
+    /// idle tunnel.
+    pub counters: Option<(u64, u64)>,
+    /// When `counters` was read, so a rate can be derived between two samples.
+    pub sampled_at: Instant,
+    /// Combined throughput in bytes/second over the last interval. `None` until
+    /// there are two samples to compare — never a misleading `0 B/s`.
+    pub rate: Option<u64>,
+    /// The tunnel's own address, from `getifaddrs`.
+    pub ip: Option<IpAddr>,
+}
+
+/// Shortest gap between two samples that still yields a rate. Well under the 5 s
+/// refresh interval, so normal refreshes always qualify; it only filters the
+/// back-to-back fetches at startup or after a VPN state change.
+const MIN_RATE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Fill in `rate` on `new` by comparing against the previous sample of the same
+/// tunnel. Pure so the edge cases are unit-tested.
+///
+/// A rate is left `None` when the tunnel is new, when the two samples are less
+/// than `MIN_RATE_INTERVAL` apart, or when a counter went *backwards* — the
+/// interface was taken down and up, which resets its counters, and a negative
+/// delta must not become a huge unsigned rate.
+///
+/// The minimum interval matters: at startup the initial fetch and the refresh
+/// timer's first tick land milliseconds apart, and the counters have barely moved
+/// between them, so the "rate" came out as 0 B/s on a busy tunnel — exactly the
+/// misleading reading a missing rate is meant to avoid. Samples that close
+/// together say nothing reliable about throughput, so no rate is shown until a
+/// proper interval has passed.
+fn apply_rates(prev: &[TunnelStats], new: &mut [TunnelStats]) {
+    for stats in new.iter_mut() {
+        stats.rate = prev.iter().find(|p| p.name == stats.name).and_then(|p| {
+            let (old_rx, old_tx) = p.counters?;
+            let (rx, tx) = stats.counters?;
+            let elapsed = stats.sampled_at.checked_duration_since(p.sampled_at)?;
+            if elapsed < MIN_RATE_INTERVAL || rx < old_rx || tx < old_tx {
+                return None;
+            }
+            let secs = elapsed.as_secs_f64();
+            Some((((rx - old_rx) + (tx - old_tx)) as f64 / secs) as u64)
+        });
+    }
+}
+
+/// Human-readable byte count, 1024-based: `820 B`, `1.2 KB`, `340.0 MB`.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+impl TunnelStats {
+    /// The `Transfer:` line, Android-style: cumulative totals plus, when
+    /// known, the current rate. `None` if the counters were unreadable, so the
+    /// line is omitted rather than showing a zero that looks like an idle tunnel.
+    fn transfer_line(&self) -> Option<String> {
+        let (rx, tx) = self.counters?;
+        let mut line = format!("Transfer: ↑{} ↓{}", format_bytes(tx), format_bytes(rx));
+        if let Some(rate) = self.rate {
+            line.push_str(&format!(" · {}/s", format_bytes(rate)));
+        }
+        Some(line)
+    }
+}
+
+/// Marker line `format_current` emits between the IP lines and the VPN section.
+/// The popup renders it as a real horizontal rule; as plain text it is a row of
+/// `─`, so the string stays readable on its own.
+const CURRENT_DIVIDER: &str = "────────────────────────";
+
 #[derive(Debug, Clone)]
 pub struct NetworkInfo {
     pub wifi_networks: Vec<String>,
     pub ethernet_interfaces: Vec<String>,
     pub vpn_tunnels: Vec<String>,
+    /// Per-tunnel detail for the popup's "Current" section; one entry per name in `vpn_tunnels`.
+    pub vpn_stats: Vec<TunnelStats>,
     pub default_interface: Option<String>,
 }
 
@@ -262,12 +353,13 @@ impl NetworkInfo {
         self.wifi_networks.is_empty() && self.ethernet_interfaces.is_empty()
     }
 
-    /// Full detail for the panel tooltip (Phase 3.2).
+    /// Full detail for the popup's "Current" section (formerly the Phase 3.2
+    /// hover tooltip, moved because a tooltip cannot refresh while open).
     ///
     /// The panel item must stay narrow, so it shows an abbreviated form; this is
     /// where the complete picture goes — every connection, both full IPs, and
     /// tunnel state. Pure, so it is unit-tested like the other formatters.
-    pub fn format_tooltip(&self, public_ip: &str, local_ip: &str) -> String {
+    pub fn format_current(&self, public_ip: &str, local_ip: &str) -> String {
         let mut lines: Vec<String> = Vec::new();
 
         if self.wifi_networks.is_empty() {
@@ -295,7 +387,24 @@ impl NetworkInfo {
         if self.vpn_tunnels.is_empty() {
             lines.push("VPN: none".to_string());
         } else {
+            lines.push(CURRENT_DIVIDER.to_string());
             lines.push(format!("VPN: {}", self.vpn_tunnels.join(", ")));
+
+            // Per-tunnel detail (not summed: a total would hide which tunnel is
+            // carrying traffic). With one tunnel the lines stand alone; with
+            // several each block is labelled with the tunnel's name.
+            let labelled = self.vpn_stats.len() > 1;
+            for stats in &self.vpn_stats {
+                if labelled {
+                    lines.push(stats.name.clone());
+                }
+                if let Some(transfer) = stats.transfer_line() {
+                    lines.push(transfer);
+                }
+                if let Some(ip) = stats.ip {
+                    lines.push(format!("IP: {ip}"));
+                }
+            }
         }
 
         lines.join("\n")
@@ -393,7 +502,7 @@ fn item_outline(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style
     }
 }
 
-/// The full address remains available in the tooltip (3.2), which is why this
+/// The full address remains available in the popup's "Current" section, which is why this
 /// is applied at render time rather than to the stored value.
 fn abbreviate_ip(ip: &str) -> String {
     // Anything that parses as IPv4 is short enough to show whole. Non-IP
@@ -442,9 +551,6 @@ pub struct Window {
 pub enum Message {
     TogglePopup,
     PopupClosed(Id),
-    /// Surface actions from the tooltip widget (Phase 3.2). The tooltip is a
-    /// Wayland subsurface, so it drives itself through the surface action API.
-    Surface(cosmic::surface::Action<Message>),
     /// Enable/disable one segment (Phase 3.4).
     ToggleSegment(Segment),
     /// Accent-colour one segment.
@@ -506,11 +612,8 @@ impl cosmic::Application for Window {
                 .iter()
                 .any(|s| s.segment == seg && s.enabled)
         };
-        let (want_network, want_public_ip, want_local_ip) = (
-            enabled(Segment::Network),
-            enabled(Segment::PublicIp),
-            enabled(Segment::LocalIp),
-        );
+        let (want_public_ip, want_local_ip) =
+            (enabled(Segment::PublicIp), enabled(Segment::LocalIp));
 
         let window = Window {
             core,
@@ -520,9 +623,14 @@ impl cosmic::Application for Window {
                 wifi_networks: Vec::new(),
                 ethernet_interfaces: Vec::new(),
                 vpn_tunnels: Vec::new(),
+                vpn_stats: Vec::new(),
                 default_interface: None,
             },
-            last_network_refresh: Instant::now() - NETWORK_REFRESH_INTERVAL,
+            // `init` fetches network info itself, so mark it as just refreshed:
+            // otherwise the refresh timer's immediate first tick fetches again a
+            // few milliseconds later, which is redundant work and (before the
+            // rate had a minimum interval) produced a bogus 0 B/s.
+            last_network_refresh: Instant::now(),
             public_display: "Loading...".to_string(),
             local_display: "Loading...".to_string(),
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
@@ -533,12 +641,14 @@ impl cosmic::Application for Window {
 
         // 0.6: only fetch what is actually displayed. Previously all four ran
         // unconditionally regardless of the `show_*` flags.
-        let mut initial_tasks = Vec::new();
-        if want_network {
-            initial_tasks.push(cosmic::Task::perform(fetch_network_info(), |info| {
-                cosmic::Action::App(Message::UpdateNetworkInfo(info))
-            }));
-        }
+        //
+        // The exception is network info: the popup's "Current" section reads it (connection names,
+        // default route, VPN tunnels and their transfer) whichever panel segments
+        // are enabled, so it is always fetched. Gating it on the Network segment
+        // left that section permanently empty in the default config.
+        let mut initial_tasks = vec![cosmic::Task::perform(fetch_network_info(), |info| {
+            cosmic::Action::App(Message::UpdateNetworkInfo(info))
+        })];
         if want_public_ip {
             initial_tasks.push(cosmic::Task::perform(fetch_public_ip(), |ip| {
                 cosmic::Action::App(Message::UpdatePublicIp(ip))
@@ -574,8 +684,7 @@ impl cosmic::Application for Window {
             //
             // Show the applet's own icon at the panel's normal applet size
             // instead: it is the icon the panel picker shows, so it is
-            // recognisable, and at this size it is comfortably clickable. The
-            // name is available in the tooltip.
+            // recognisable, and at this size it is comfortably clickable.
             let (w, h) = self.core.applet.suggested_size(true);
             widget::icon::from_name(Self::APP_ID)
                 .size(w.max(16))
@@ -642,21 +751,13 @@ impl cosmic::Application for Window {
             self.autosize_id.clone(),
         );
 
-        // Phase 3.2: full detail on hover. The tooltip is a Wayland subsurface
-        // owned by the panel, so it is driven through surface actions rather
-        // than by our own state. `has_popup` suppresses it while the settings
-        // popup is open.
-        self.core
-            .applet
-            .applet_tooltip::<Message>(
-                autosize,
-                self.network_info
-                    .format_tooltip(&self.public_display, &self.local_display),
-                self.popup.is_some(),
-                Message::Surface,
-                None,
-            )
-            .into()
+        // No hover tooltip. The full detail (every connection, full IPs, VPN
+        // transfer) lives in the click popup's "Current" section instead. A
+        // libcosmic tooltip is a snapshot: its text is captured when the hover
+        // surface is created and never re-rendered while it is open, so a
+        // cumulative total and a rate sat frozen and read as a dead tunnel. The
+        // popup is an ordinary window and re-renders on every refresh.
+        autosize.into()
     }
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
@@ -736,8 +837,26 @@ impl cosmic::Application for Window {
             .add(widget::text("Drag to reorder."))
             .add(rows);
 
+        // "Current": live detail, re-rendered on every refresh because the popup
+        // is an ordinary window. Each line of `format_current` is its own text
+        // item so the divider can be a real rule rather than a row of `─`.
+        let mut current = widget::Column::new().spacing(spacing.space_xxs);
+        for line in self
+            .network_info
+            .format_current(&self.public_display, &self.local_display)
+            .lines()
+        {
+            if line == CURRENT_DIVIDER {
+                current = current.push(widget::divider::horizontal::default());
+            } else {
+                current = current.push(widget::text(line.to_string()));
+            }
+        }
+        let current_section = settings::section().title("Current").add(current);
+
         let content = widget::Column::new()
             .push(segment_section)
+            .push(current_section)
             .spacing(spacing.space_m)
             .padding(spacing.space_m);
 
@@ -757,22 +876,20 @@ impl cosmic::Application for Window {
                 .any(|s| s.segment == seg && s.enabled)
         };
 
-        // The network refresh also drives VPN state: `vpn_active` flips trigger a
-        // refetch, and the tooltip renders `vpn_tunnels`. So it is gated on
-        // Network alone now that VPN is not a panel segment — but note the
-        // tooltip's VPN line is only as fresh as this subscription, which is why
-        // it stays gated on Network rather than on nothing.
-        if enabled(Segment::Network) {
-            subscriptions.push(Subscription::run(|| {
-                cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
-                    let mut interval = time::interval(NETWORK_REFRESH_INTERVAL);
-                    loop {
-                        interval.tick().await;
-                        let _ = channel.send(Message::RefreshNetwork).await;
-                    }
-                })
-            }));
-        }
+        // The network refresh is unconditional. The "Current" section renders connection
+        // names, the default route and the VPN section (tunnels, transfer, rate)
+        // from it whichever panel segments are enabled, and the rate needs
+        // periodic samples. Gating it on the Network segment would leave the
+        // section stale or empty in the default config (public IP only).
+        subscriptions.push(Subscription::run(|| {
+            cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
+                let mut interval = time::interval(NETWORK_REFRESH_INTERVAL);
+                loop {
+                    interval.tick().await;
+                    let _ = channel.send(Message::RefreshNetwork).await;
+                }
+            })
+        }));
 
         if enabled(Segment::LocalIp) {
             subscriptions.push(Subscription::run(|| {
@@ -840,9 +957,6 @@ impl cosmic::Application for Window {
                     self.popup = None;
                 }
             }
-            Message::Surface(action) => {
-                return cosmic::task::message(cosmic::Action::Surface(action));
-            }
             Message::ToggleSegment(segment) => {
                 if let Some(seg) = self
                     .config
@@ -888,8 +1002,11 @@ impl cosmic::Application for Window {
                     });
                 }
             }
-            Message::UpdateNetworkInfo(info) => {
+            Message::UpdateNetworkInfo(mut info) => {
                 let had_vpn = !self.network_info.vpn_tunnels.is_empty();
+                // The fetch is stateless, so the rate is derived here, where the
+                // previous sample is still available.
+                apply_rates(&self.network_info.vpn_stats, &mut info.vpn_stats);
                 self.network_info = info;
                 let has_vpn_now = !self.network_info.vpn_tunnels.is_empty();
 
@@ -1022,7 +1139,7 @@ impl Window {
             cosmic::theme::Text::Default
         };
 
-        // IP segments are abbreviated for the panel; the tooltip shows the full
+        // IP segments are abbreviated for the panel; the popup shows the full
         // values (3.1 + 3.2).
         let text = match seg.segment {
             Segment::Network => self.network_info.format_networks(&self.config.offline_text),
@@ -1045,11 +1162,16 @@ async fn fetch_network_info() -> NetworkInfo {
         wifi_networks: Vec::new(),
         ethernet_interfaces: Vec::new(),
         vpn_tunnels: Vec::new(),
+        vpn_stats: Vec::new(),
         default_interface: None,
     };
 
-    // Live VPN tunnels straight from sysfs (single source of truth, ROADMAP §5.3).
-    info.vpn_tunnels = net::vpn_tunnels();
+    // The sysfs half: tunnels, their counters and addresses. Kept apart from the
+    // NetworkManager half below because Phase 5.1 will move NM to D-Bus signals,
+    // but byte counters have no signal and wg-quick tunnels are invisible to NM,
+    // so this half stays on a timer regardless.
+    info.vpn_stats = fetch_vpn_stats();
+    info.vpn_tunnels = info.vpn_stats.iter().map(|s| s.name.clone()).collect();
 
     // Connection names and types need NetworkManager. `default_interface` is the
     // *connection* name when known (e.g. `Wired connection 1`), else the device.
@@ -1089,6 +1211,23 @@ async fn fetch_network_info() -> NetworkInfo {
         .collect();
 
     info
+}
+
+/// Live VPN tunnels with their counters and addresses (sysfs + getifaddrs, no
+/// subprocess, no privileges). `rate` is left empty: it needs two samples, so it
+/// is filled in by `UpdateNetworkInfo`, which holds the previous one.
+fn fetch_vpn_stats() -> Vec<TunnelStats> {
+    let sampled_at = Instant::now();
+    net::vpn_tunnels()
+        .into_iter()
+        .map(|name| TunnelStats {
+            counters: net::read_interface_counters(&name),
+            sampled_at,
+            rate: None,
+            ip: net::interface_ip(&name),
+            name,
+        })
+        .collect()
 }
 
 /// The local IP of the default-route interface, from getifaddrs(3).
@@ -1257,6 +1396,7 @@ mod tests {
             wifi_networks: vec![],
             ethernet_interfaces: vec![],
             vpn_tunnels: vec![],
+            vpn_stats: vec![],
             default_interface: None,
         };
         assert!(info.is_offline());
@@ -1270,6 +1410,7 @@ mod tests {
             wifi_networks: vec![],
             ethernet_interfaces: vec!["Wired connection 1".to_string()],
             vpn_tunnels: vec![],
+            vpn_stats: vec![],
             default_interface: Some("Wired connection 1".to_string()),
         };
         assert!(!info.is_offline());
@@ -1282,23 +1423,25 @@ mod tests {
             wifi_networks: vec!["Home".to_string()],
             ethernet_interfaces: vec!["Wired connection 1".to_string()],
             vpn_tunnels: vec![],
+            vpn_stats: vec![],
             default_interface: Some("Home".to_string()),
         };
         // Two connections -> the default one is marked with `*`.
         assert_eq!(info.format_networks("Offline"), "Home* Wired connection 1");
     }
 
-    // ---- tooltip (Phase 3.2) ----------------------------------------------
+    // ---- "Current" section (Phase 3.2, now in the popup) ----------------------------------------------
 
     #[test]
-    fn tooltip_lists_all_detail() {
+    fn current_lists_all_detail() {
         let info = NetworkInfo {
             wifi_networks: vec!["Home".to_string()],
             ethernet_interfaces: vec!["Wired connection 1".to_string()],
             vpn_tunnels: vec!["wg0".to_string()],
+            vpn_stats: vec![],
             default_interface: Some("Wired connection 1".to_string()),
         };
-        let tip = info.format_tooltip("203.0.113.5", "192.168.1.20");
+        let tip = info.format_current("203.0.113.5", "192.168.1.20");
         assert!(tip.contains("WiFi: Home"), "{tip}");
         assert!(tip.contains("Ethernet: Wired connection 1"), "{tip}");
         assert!(tip.contains("Default route: Wired connection 1"), "{tip}");
@@ -1308,34 +1451,252 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_marks_absent_things_as_dashes() {
-        // Offline with no VPN: every section still appears, so the tooltip does
+    fn current_marks_absent_things_as_dashes() {
+        // Offline with no VPN: every section still appears, so the section does
         // not change shape between states.
         let info = NetworkInfo {
             wifi_networks: vec![],
             ethernet_interfaces: vec![],
             vpn_tunnels: vec![],
+            vpn_stats: vec![],
             default_interface: None,
         };
-        let tip = info.format_tooltip("Offline", "No Network");
+        let tip = info.format_current("Offline", "No Network");
         assert!(tip.contains("WiFi: —"), "{tip}");
         assert!(tip.contains("Ethernet: —"), "{tip}");
         assert!(tip.contains("Default route: —"), "{tip}");
         assert!(tip.contains("VPN: none"), "{tip}");
     }
 
+    // ---- VPN transfer (Phase 4) -------------------------------------------
+
+    fn stats(name: &str, counters: Option<(u64, u64)>, at: Instant) -> TunnelStats {
+        TunnelStats {
+            name: name.to_string(),
+            counters,
+            sampled_at: at,
+            rate: None,
+            ip: None,
+        }
+    }
+
+    fn info_with(vpn_stats: Vec<TunnelStats>) -> NetworkInfo {
+        NetworkInfo {
+            wifi_networks: vec![],
+            ethernet_interfaces: vec![],
+            vpn_tunnels: vpn_stats.iter().map(|s| s.name.clone()).collect(),
+            vpn_stats,
+            default_interface: None,
+        }
+    }
+
     #[test]
-    fn tooltip_shows_full_ipv6_unabbreviated() {
-        // The tooltip is the reveal surface for 3.1's abbreviation: the full
+    fn formats_bytes_at_unit_boundaries() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(820), "820 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
+        // Never runs off the end of the unit table.
+        assert_eq!(format_bytes(u64::MAX), "16777216.0 TB");
+    }
+
+    #[test]
+    fn transfer_line_shows_totals_and_rate() {
+        let mut s = stats("wg0", Some((340 * 1024 * 1024, 1288490189)), Instant::now());
+        s.rate = Some(12 * 1024);
+        assert_eq!(
+            s.transfer_line().unwrap(),
+            "Transfer: ↑1.2 GB ↓340.0 MB · 12.0 KB/s"
+        );
+    }
+
+    #[test]
+    fn transfer_line_without_a_rate_omits_it() {
+        // No second sample yet: show the totals, not a misleading "0 B/s".
+        let s = stats("wg0", Some((2268, 2484)), Instant::now());
+        assert_eq!(s.transfer_line().unwrap(), "Transfer: ↑2.4 KB ↓2.2 KB");
+    }
+
+    #[test]
+    fn an_idle_tunnel_shows_zero_rather_than_hiding() {
+        // A tunnel that is up but unused genuinely reads 0 (verified live).
+        let mut s = stats("wg0", Some((0, 0)), Instant::now());
+        s.rate = Some(0);
+        assert_eq!(s.transfer_line().unwrap(), "Transfer: ↑0 B ↓0 B · 0 B/s");
+    }
+
+    #[test]
+    fn unreadable_counters_omit_the_transfer_line() {
+        // None is not an idle tunnel; showing zero would be a lie.
+        let s = stats("wg0", None, Instant::now());
+        assert_eq!(s.transfer_line(), None);
+    }
+
+    #[test]
+    fn rate_is_the_combined_delta_over_elapsed_time() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let prev = vec![stats("wg0", Some((1000, 2000)), t0)];
+        let mut new = vec![stats("wg0", Some((1256, 2256)), t1)];
+        apply_rates(&prev, &mut new);
+        // (256 + 256) bytes over 2 s.
+        assert_eq!(new[0].rate, Some(256));
+    }
+
+    #[test]
+    fn a_new_tunnel_has_no_rate() {
+        let t0 = Instant::now();
+        let prev = vec![stats("tun0", Some((1, 1)), t0)];
+        let mut new = vec![stats("wg0", Some((500, 500)), t0 + Duration::from_secs(5))];
+        apply_rates(&prev, &mut new);
+        assert_eq!(new[0].rate, None);
+    }
+
+    #[test]
+    fn first_sample_has_no_rate() {
+        let mut new = vec![stats("wg0", Some((500, 500)), Instant::now())];
+        apply_rates(&[], &mut new);
+        assert_eq!(new[0].rate, None);
+    }
+
+    #[test]
+    fn a_counter_reset_is_not_a_huge_rate() {
+        // The interface bounced: counters restart near zero. Unsigned subtraction
+        // would wrap into an enormous bogus rate; it must be None instead.
+        let t0 = Instant::now();
+        let prev = vec![stats("wg0", Some((9_000_000, 9_000_000)), t0)];
+        let mut new = vec![stats("wg0", Some((100, 100)), t0 + Duration::from_secs(5))];
+        apply_rates(&prev, &mut new);
+        assert_eq!(new[0].rate, None);
+    }
+
+    #[test]
+    fn samples_too_close_together_give_no_rate() {
+        // The startup case: the initial fetch and the timer's first tick land
+        // milliseconds apart with barely any traffic between them. That is not a
+        // measurement, and reporting "0 B/s" would read as a dead tunnel.
+        let t0 = Instant::now();
+        let prev = vec![stats("wg0", Some((1000, 1000)), t0)];
+        let mut new = vec![stats(
+            "wg0",
+            Some((1000, 1000)),
+            t0 + MIN_RATE_INTERVAL - Duration::from_millis(1),
+        )];
+        apply_rates(&prev, &mut new);
+        assert_eq!(new[0].rate, None);
+    }
+
+    #[test]
+    fn samples_at_the_minimum_interval_give_a_rate() {
+        let t0 = Instant::now();
+        let prev = vec![stats("wg0", Some((0, 0)), t0)];
+        let mut new = vec![stats("wg0", Some((1024, 1024)), t0 + MIN_RATE_INTERVAL)];
+        apply_rates(&prev, &mut new);
+        // 2048 bytes over 2 s.
+        assert_eq!(new[0].rate, Some(1024));
+    }
+
+    #[test]
+    fn the_regular_refresh_interval_always_qualifies() {
+        // The normal 5 s cadence must never be filtered out by the minimum.
+        assert!(MIN_RATE_INTERVAL < NETWORK_REFRESH_INTERVAL);
+    }
+
+    #[test]
+    fn no_elapsed_time_gives_no_rate() {
+        // Guards the division by zero.
+        let t0 = Instant::now();
+        let prev = vec![stats("wg0", Some((0, 0)), t0)];
+        let mut new = vec![stats("wg0", Some((10, 10)), t0)];
+        apply_rates(&prev, &mut new);
+        assert_eq!(new[0].rate, None);
+    }
+
+    #[test]
+    fn unreadable_counters_on_either_side_give_no_rate() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(5);
+        let mut new = vec![stats("wg0", Some((10, 10)), t1)];
+        apply_rates(&[stats("wg0", None, t0)], &mut new);
+        assert_eq!(new[0].rate, None);
+        let mut new = vec![stats("wg0", None, t1)];
+        apply_rates(&[stats("wg0", Some((10, 10)), t0)], &mut new);
+        assert_eq!(new[0].rate, None);
+    }
+
+    #[test]
+    fn current_vpn_section_has_divider_transfer_and_ip() {
+        let mut s = stats("wg0", Some((1000, 2000)), Instant::now());
+        s.rate = Some(128);
+        s.ip = Some("10.65.124.95".parse().unwrap());
+        let tip = info_with(vec![s]).format_current("203.0.113.5", "192.168.1.20");
+        let lines: Vec<&str> = tip.lines().collect();
+        let local = lines
+            .iter()
+            .position(|l| l.starts_with("Local IP"))
+            .unwrap();
+        // Divider immediately after Local IP, then the VPN block in order.
+        assert_eq!(lines[local + 1], CURRENT_DIVIDER);
+        assert_eq!(lines[local + 2], "VPN: wg0");
+        // 2000 B is 1.95 KB, which rounds to 2.0 at one decimal.
+        assert_eq!(lines[local + 3], "Transfer: ↑2.0 KB ↓1000 B · 128 B/s");
+        assert_eq!(lines[local + 4], "IP: 10.65.124.95");
+        assert_eq!(lines.len(), local + 5);
+    }
+
+    #[test]
+    fn current_without_a_tunnel_has_no_divider() {
+        let tip = info_with(vec![]).format_current("203.0.113.5", "192.168.1.20");
+        assert!(!tip.contains(CURRENT_DIVIDER), "{tip}");
+        assert!(tip.ends_with("VPN: none"), "{tip}");
+    }
+
+    #[test]
+    fn current_lists_each_tunnel_separately_not_summed() {
+        let a = stats("wg0", Some((1000, 1000)), Instant::now());
+        let b = stats("tun0", Some((5000, 5000)), Instant::now());
+        let tip = info_with(vec![a, b]).format_current("x", "y");
+        assert!(tip.contains("VPN: wg0, tun0"), "{tip}");
+        // Each block is labelled, and each carries its own totals.
+        assert!(tip.contains("\nwg0\nTransfer: ↑1000 B ↓1000 B"), "{tip}");
+        assert!(tip.contains("\ntun0\nTransfer: ↑4.9 KB ↓4.9 KB"), "{tip}");
+        assert_eq!(tip.matches("Transfer:").count(), 2);
+    }
+
+    #[test]
+    fn a_single_tunnel_is_not_labelled_redundantly() {
+        let s = stats("wg0", Some((1, 1)), Instant::now());
+        let tip = info_with(vec![s]).format_current("x", "y");
+        // "VPN: wg0" already names it; no bare "wg0" line.
+        assert!(!tip.lines().any(|l| l == "wg0"), "{tip}");
+    }
+
+    #[test]
+    fn current_omits_ip_and_transfer_when_unavailable() {
+        // Detected, but nothing readable: still listed, nothing invented.
+        let s = stats("wg0", None, Instant::now());
+        let tip = info_with(vec![s]).format_current("x", "y");
+        assert!(tip.contains("VPN: wg0"), "{tip}");
+        assert!(!tip.contains("Transfer:"), "{tip}");
+        assert!(!tip.contains("IP: 1"), "{tip}");
+    }
+
+    #[test]
+    fn current_shows_full_ipv6_unabbreviated() {
+        // The "Current" section is the reveal surface for 3.1's abbreviation: the full
         // address must appear here even when the panel shows a shortened form.
         let info = NetworkInfo {
             wifi_networks: vec![],
             ethernet_interfaces: vec!["enp1s0".to_string()],
             vpn_tunnels: vec![],
+            vpn_stats: vec![],
             default_interface: Some("enp1s0".to_string()),
         };
         let full = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
-        let tip = info.format_tooltip(full, full);
+        let tip = info.format_current(full, full);
         assert!(tip.contains(full), "{tip}");
     }
 
@@ -1589,6 +1950,7 @@ mod tests {
             wifi_networks: vec![],
             ethernet_interfaces: vec![],
             vpn_tunnels: vec![],
+            vpn_stats: vec![],
             default_interface: None,
         };
         assert_eq!(info.format_networks("Sin conexión"), "Sin conexión");

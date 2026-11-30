@@ -2,7 +2,8 @@
 
 A [COSMIC](https://system76.com/cosmic) panel applet that shows your network
 connection, public IP address, and local IP address, so you can glance at the
-panel and confirm what you are on. VPN tunnel state is shown in the tooltip.
+panel and confirm what you are on. VPN tunnel state and live transfer
+are shown in the settings popup, under "Current".
 
 Written for people who switch between WiFi, wired Ethernet, and VPN tunnels
 through the day.
@@ -13,7 +14,7 @@ through the day.
 - Public IP address, fetched over HTTPS with a fallback endpoint
 - Local IP address
 - VPN tunnel detection (WireGuard, OpenVPN, and anything else with a netdev),
-  reported in the tooltip
+  with live transfer totals and rate, shown in the popup
 - Per-element visibility toggles, accent colours, and drag-to-reorder
 - Sensible defaults; the rest is configurable via the config files (below)
 
@@ -126,7 +127,10 @@ The **order of `segments` is the order they appear in the panel**. The default
 is `Network, PublicIp, LocalIp` with only `PublicIp` enabled.
 
 **VPN is not a panel element.** Its state is detail rather than a glance-value,
-so it appears only in the applet's tooltip, listed last below the IP addresses.
+so it appears only in the popup's "Current" section (click the applet), listed
+last below the IP addresses, with each tunnel's transfer totals, current rate
+and address. The section refreshes about every five seconds while the popup is
+open.
 There is no VPN entry to enable, disable, reorder, or recolour.
 
 A malformed `segments` list is repaired on load rather than rejected:
@@ -136,10 +140,25 @@ with defaults — so a hand-edited file cannot leave the panel in a broken state
 ### Version note
 
 The schema is at `v4`. `v4` removed `Vpn` from `segments` and dropped the
-`vpn_idle_text` key, since VPN moved to the tooltip; a `v3` configuration is not
+`vpn_idle_text` key, since VPN moved to the popup; a `v3` configuration is not
 migrated and returns to defaults once. The `v2` layout used separate `show_*`
 and `*_accent` booleans and could not express a free ordering; it is likewise
 not migrated.
+
+## Known limitations
+
+**VPN detection is by interface name.** A tunnel is recognised if its interface
+is up and named `wg*`, `tun*` or `tap*`. That covers WireGuard (wg-quick or
+NetworkManager) and OpenVPN. It does **not** detect products that name their
+interface differently, such as Tailscale (`tailscale0`), ZeroTier (`zt*`),
+Netbird (`wt0`) or Nebula, and tunnels running in userspace mode have no network
+interface to find at all.
+
+**VPN health is traffic, not handshake.** The "Current" section shows how many
+bytes have moved through a tunnel and the current rate, read from world-readable
+interface counters, so no root access is needed. Rising numbers mean traffic is
+flowing; they do not prove the tunnel is healthy. Handshake status needs root
+and is not shown. A tunnel that is up but idle correctly reads `0 B`.
 
 ## How it works
 

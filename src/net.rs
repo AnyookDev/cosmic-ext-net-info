@@ -131,6 +131,32 @@ pub fn vpn_tunnels() -> Vec<String> {
         .collect()
 }
 
+/// Parse one `/sys/class/net/<if>/statistics/*_bytes` file: a decimal integer
+/// followed by a newline. Anything else is `None` rather than a silent zero, so
+/// an unreadable counter is never mistaken for an idle tunnel.
+pub fn parse_counter(contents: &str) -> Option<u64> {
+    contents.trim().parse().ok()
+}
+
+/// Cumulative `(rx_bytes, tx_bytes)` for an interface since it came up.
+///
+/// World-readable sysfs, so no privileges are needed, and visible inside the
+/// Flatpak sandbox (verified against a live `wg0`). This is the one place the
+/// applet builds a filesystem path from a name, so the name is validated here, at
+/// the sink, before it is interpolated (ROADMAP §3). Returns `None` if the name is
+/// rejected or either counter is missing or unparseable.
+pub fn read_interface_counters(iface: &str) -> Option<(u64, u64)> {
+    if !crate::validate_device_name(iface) {
+        return None;
+    }
+    let read = |file: &str| {
+        std::fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{file}"))
+            .ok()
+            .and_then(|s| parse_counter(&s))
+    };
+    Some((read("rx_bytes")?, read("tx_bytes")?))
+}
+
 /// The interface carrying the default route, from `/proc/net/route`.
 pub fn default_interface() -> Option<String> {
     let contents = std::fs::read_to_string("/proc/net/route").ok()?;
@@ -418,19 +444,54 @@ async fn active_ap_ssid(
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-// NOTE for Phase 4 (VPN liveness): byte counters are available two ways inside
-// the sandbox, both verified working:
-//   1. `/sys/class/net/<iface>/statistics/{rx,tx}_bytes` — world-readable, no root.
-//      Validated against `validate_device_name` before building the path.
-//   2. NetworkManager's `org.freedesktop.NetworkManager.Device.Statistics` D-Bus
-//      interface (`RxBytes`/`TxBytes` as uint64, plus a `RefreshRateMs` setter).
-//      Structured, so it needs no path construction at all — no traversal risk.
-// Neither is used by 0.1.0, so no helper is defined here yet; add it when the
-// liveness display lands rather than carrying dead code.
+// Phase 4 (VPN liveness) uses `/sys/class/net/<iface>/statistics/{rx,tx}_bytes`
+// (`read_interface_counters`). NetworkManager's `Device.Statistics` D-Bus
+// interface was the alternative, but it only exists for NM-managed devices, and
+// wg-quick tunnels are not NM-managed — sysfs is the one source that covers every
+// kind of tunnel.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- byte counters ----------------------------------------------------
+
+    #[test]
+    fn parses_a_sysfs_counter() {
+        // sysfs files end in a newline.
+        assert_eq!(parse_counter("2268\n"), Some(2268));
+        assert_eq!(parse_counter("0\n"), Some(0));
+        assert_eq!(parse_counter("18446744073709551615"), Some(u64::MAX));
+    }
+
+    #[test]
+    fn rejects_unparseable_counters() {
+        // An unreadable counter must be None, never a silent 0 that would read
+        // as an idle tunnel.
+        assert_eq!(parse_counter(""), None);
+        assert_eq!(parse_counter("abc"), None);
+        assert_eq!(parse_counter("-5"), None);
+        assert_eq!(parse_counter("12 34"), None);
+    }
+
+    #[test]
+    fn counters_refuse_a_path_traversing_name() {
+        // Validated at the sink (ROADMAP §3): these must never reach the filesystem.
+        for name in ["../../etc/shadow", "wg0/../..", "..", "", "a/b"] {
+            assert_eq!(read_interface_counters(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn counters_for_a_missing_interface_are_none() {
+        assert_eq!(read_interface_counters("nonexistent9"), None);
+    }
+
+    #[test]
+    fn counters_for_loopback_are_readable() {
+        // `lo` exists on every Linux host, so this exercises the real sysfs read.
+        assert!(read_interface_counters("lo").is_some());
+    }
 
     // ---- parse_proc_net_route --------------------------------------------
 
