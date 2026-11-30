@@ -101,18 +101,17 @@ key**, not a single file — each key is pretty-printed RON in its own
 extensionless file:
 
 ```
-~/.config/cosmic/io.github.AnyookDev.cosmic-ext-net-info/v4/<field_name>
+~/.config/cosmic/io.github.AnyookDev.cosmic-ext-net-info/v1/<field_name>
 ```
 
 For example, to change the text shown when there is no connection, edit
-`.../v4/offline_text` and set it to `"No connection"`.
+`.../v1/offline_text` and set it to `"No connection"`.
 
 Available keys:
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
 | `segments` | list | see below | The panel elements, **in display order** |
-| `separator` | string | `""` (none) | Text between adjacent panel items |
 | `offline_text` | string | `"Offline"` | Shown when there is no connection |
 
 Each entry in `segments` has:
@@ -122,7 +121,6 @@ Each entry in `segments` has:
 | `segment` | enum | `Network`, `PublicIp`, or `LocalIp` |
 | `enabled` | bool | Whether it appears in the panel |
 | `accent` | bool | Whether it is accent-coloured |
-| `label` | string | Optional override; empty uses the built-in name |
 
 The **order of `segments` is the order they appear in the panel**. The default
 is `Network, PublicIp, LocalIp` with only `PublicIp` enabled.
@@ -131,20 +129,17 @@ is `Network, PublicIp, LocalIp` with only `PublicIp` enabled.
 so it appears only in the popup's "Current" section (click the applet), listed
 last below the IP addresses, with each tunnel's transfer totals, current rate
 and address. The section refreshes about every five seconds while the popup is
-open.
-There is no VPN entry to enable, disable, reorder, or recolour.
+open. There is no VPN entry to enable, disable, reorder, or recolour.
 
 A malformed `segments` list is repaired on load rather than rejected:
 duplicates are dropped (keeping the first), and any missing segment is appended
 with defaults — so a hand-edited file cannot leave the panel in a broken state.
 
-### Version note
+### Schema version
 
-The schema is at `v4`. `v4` removed `Vpn` from `segments` and dropped the
-`vpn_idle_text` key, since VPN moved to the popup; a `v3` configuration is not
-migrated and returns to defaults once. The `v2` layout used separate `show_*`
-and `*_accent` booleans and could not express a free ordering; it is likewise
-not migrated.
+The config folder is named for the schema version, currently `v1`. The version
+changes only if an existing key's meaning changes, so settings carry over
+between releases.
 
 ## Known limitations
 

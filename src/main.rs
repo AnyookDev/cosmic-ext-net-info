@@ -70,11 +70,6 @@ pub struct SegmentConfig {
     pub segment: Segment,
     pub enabled: bool,
     pub accent: bool,
-    /// Overrides `Segment::label()` when non-empty. Lets a user rename an
-    /// element (e.g. show "Tunnel" instead of "VPN"). Empty means "use the
-    /// default label", which keeps the common case zero-config.
-    #[serde(default)]
-    pub label: String,
 }
 
 impl SegmentConfig {
@@ -85,48 +80,27 @@ impl SegmentConfig {
             segment,
             enabled: segment.default_enabled(),
             accent: segment.default_accent(),
-            label: String::new(),
-        }
-    }
-
-    /// The label to display for this segment, falling back to the built-in one.
-    pub fn display_label(&self) -> &str {
-        if self.label.is_empty() {
-            self.segment.label()
-        } else {
-            &self.label
         }
     }
 }
 
 /// Panel configuration.
 ///
-/// Version 3 replaced the flat set of `show_*`/`*_accent` booleans with an
-/// ordered segment list. Existing v2 settings are **not** migrated: the fields
-/// are entirely different, and the loader starts fresh at v3. Since the shipped
-/// defaults were also the previous defaults, this only affects someone who had
-/// customised, and they can re-apply their choices once.
+/// **The schema version below is a promise to users.** It names the config
+/// folder (`.../v1/`), and a change to the *shape* of an existing key — removing
+/// or renaming a key or enum variant, or changing a type — needs a bump and a
+/// decision about migrating what users already have. Adding a new key does not:
+/// a missing file falls back to its default. Do not bump casually.
 #[derive(Debug, Clone, CosmicConfigEntry, PartialEq, Serialize, Deserialize)]
-#[version = 4]
+#[version = 1]
 pub struct NetMonitorConfig {
     /// Segments in display order. `validate` guarantees this holds each of the
     /// three segments exactly once.
     pub segments: Vec<SegmentConfig>,
 
-    /// Text placed between adjacent panel items (Phase 3.5).
-    #[serde(default = "default_separator")]
-    pub separator: String,
-
     /// Shown for the network element when there is no connection.
     #[serde(default = "default_offline_text")]
     pub offline_text: String,
-}
-
-fn default_separator() -> String {
-    // Empty by default: accent colours already distinguish the items, and a
-    // separator between every pair costs width the panel does not have. Kept
-    // configurable for anyone who wants one.
-    String::new()
 }
 
 fn default_offline_text() -> String {
@@ -141,7 +115,6 @@ impl Default for NetMonitorConfig {
                 .copied()
                 .map(SegmentConfig::new)
                 .collect(),
-            separator: default_separator(),
             offline_text: default_offline_text(),
         }
     }
@@ -165,7 +138,7 @@ impl NetMonitorConfig {
             repaired.push(existing.clone());
         }
 
-        // Append anything missing, so the picker and panel always have all four.
+        // Append anything missing, so the picker and panel always have all three.
         for segment in Segment::ALL {
             if !repaired.iter().any(|s| s.segment == segment) {
                 repaired.push(SegmentConfig::new(segment));
@@ -173,15 +146,6 @@ impl NetMonitorConfig {
         }
 
         self.segments = repaired;
-
-        // The separator default changed from " | " to empty. A config written
-        // before that change persists " | " explicitly, and a persisted value
-        // beats a default — so the new default would never be seen. Treat the
-        // exact old default as unset, since it was never a deliberate choice.
-        // Any other value (including a user-typed separator) is respected.
-        if self.separator == " | " {
-            self.separator = default_separator();
-        }
 
         if self.enabled_segments().next().is_none() {
             eprintln!("Warning: All segments disabled in config, showing placeholder");
@@ -737,18 +701,7 @@ impl cosmic::Application for Window {
         } else if elements.len() == 1 {
             elements.remove(0)
         } else {
-            // Space the items apart, then insert the separator between each pair
-            // if one is configured.
-            //
-            // The spacing is the Row's own, not part of the separator text. The
-            // earlier version relied on the separator string carrying spaces
-            // (the pre-Phase-3 code used "  |  " and "  "), so when the
-            // separator default became empty the items ran together and read as
-            // `vpnnetworklocalippublicip`. Giving the Row a spacing keeps the
-            // gap whether or not a separator is set.
-            //
-            // Whitespace-only separators count as blank, so a config holding
-            // `" "` or a stray newline does not add a second gap.
+            // Space the items apart with the Row's own spacing.
             //
             // `space_xxs` (8px on Standard density), not `space_xs` (12px).
             // v0.1.0's internal gap was the two literal spaces in
@@ -758,15 +711,13 @@ impl cosmic::Application for Window {
             // gap wider than that made the items look further apart than
             // genuinely distinct applets are. The token still tracks the
             // user's density setting rather than being a fixed pixel value.
+            //
+            // There is deliberately no separator between items: the accent
+            // colours already tell them apart, and items can be freely ordered,
+            // so no pairing can be assumed.
             let mut row = widget::Row::new().spacing(cosmic::theme::spacing().space_xxs);
-            let last = elements.len() - 1;
-            let separator = self.config.separator.as_str();
-            let show_separator = !separator.trim().is_empty();
-            for (i, el) in elements.into_iter().enumerate() {
+            for el in elements {
                 row = row.push(el);
-                if i != last && show_separator {
-                    row = row.push(widget::text(separator.to_string()));
-                }
             }
             row.into()
         };
@@ -845,7 +796,7 @@ impl cosmic::Application for Window {
                     },
                 )
                 .push(
-                    widget::text(seg.display_label().to_string())
+                    widget::text(seg.segment.label().to_string())
                         .width(Length::Fill)
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
                 )
@@ -1070,10 +1021,9 @@ impl cosmic::Application for Window {
                 // Validate here too, not just in `init`. `watch_config` emits
                 // immediately on subscribe, so a config loaded and validated at
                 // startup was being replaced a moment later by the raw on-disk
-                // value — silently undoing every repair `validate` makes (the
-                // separator migration, duplicate/missing segment repair, and so
-                // on). Validating on every update is what makes those repairs
-                // actually stick.
+                // value — silently undoing every repair `validate` makes
+                // (duplicate/missing segment repair). Validating on every update
+                // is what makes those repairs actually stick.
                 config.validate();
                 self.config = config;
             }
@@ -2022,13 +1972,11 @@ mod tests {
                     segment: Segment::LocalIp,
                     enabled: true,
                     accent: true,
-                    label: String::new(),
                 },
                 SegmentConfig {
                     segment: Segment::LocalIp,
                     enabled: false,
                     accent: false,
-                    label: String::new(),
                 },
             ],
             ..Default::default()
@@ -2055,13 +2003,11 @@ mod tests {
                     segment: Segment::LocalIp,
                     enabled: true,
                     accent: true,
-                    label: String::new(),
                 },
                 SegmentConfig {
                     segment: Segment::Network,
                     enabled: true,
                     accent: false,
-                    label: String::new(),
                 },
             ],
             ..Default::default()
@@ -2095,10 +2041,6 @@ mod tests {
     #[test]
     fn default_text_values() {
         let config = NetMonitorConfig::default();
-        // Separator defaults to empty: accent colours distinguish the items
-        // and a separator costs width. The other keeps the value the applet
-        // always used.
-        assert_eq!(config.separator, "");
         assert_eq!(config.offline_text, "Offline");
     }
 
@@ -2115,35 +2057,9 @@ mod tests {
     }
 
     #[test]
-    fn validate_clears_the_old_separator_default() {
-        // A config written before the default changed persists " | ". It was
-        // never a deliberate choice, so it should be cleared to the new
-        // default rather than masking it.
-        let mut config = NetMonitorConfig {
-            separator: " | ".to_string(),
-            ..Default::default()
-        };
-        config.validate();
-        assert_eq!(config.separator, "");
-    }
-
-    #[test]
-    fn validate_respects_a_deliberate_separator() {
-        let mut config = NetMonitorConfig {
-            separator: " · ".to_string(),
-            ..Default::default()
-        };
-        config.validate();
-        assert_eq!(config.separator, " · ");
-    }
-
-    #[test]
-    fn segment_label_override_falls_back_when_empty() {
-        let mut seg = SegmentConfig::new(Segment::LocalIp);
-        // Empty means "use the built-in label".
-        assert_eq!(seg.display_label(), "Local IP");
-        // A non-empty override wins.
-        seg.label = "Tunnel".to_string();
-        assert_eq!(seg.display_label(), "Tunnel");
+    fn segments_use_their_built_in_labels() {
+        assert_eq!(Segment::Network.label(), "Network");
+        assert_eq!(Segment::PublicIp.label(), "Public IP");
+        assert_eq!(Segment::LocalIp.label(), "Local IP");
     }
 }
