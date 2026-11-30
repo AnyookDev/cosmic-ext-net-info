@@ -269,10 +269,17 @@ fn apply_rates(prev: &[TunnelStats], new: &mut [TunnelStats]) {
 }
 
 /// Human-readable byte count, 1024-based: `820 B`, `1.2 KB`, `340.0 MB`.
+/// Human-readable byte count, 1024-based: `820 B`, `1.2 KB`, `340.0 MB`.
+///
+/// Value and unit are joined with a non-breaking space so a line containing
+/// several of these never wraps between a number and its unit (`· 12` on one
+/// line, `KB/s` on the next), which reads as broken text. Wrapping only ever
+/// happens between complete tokens.
 fn format_bytes(bytes: u64) -> String {
+    const NBSP: char = '\u{a0}'; // value and unit must not separate when wrapping
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return format!("{bytes}{NBSP}B");
     }
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -280,16 +287,18 @@ fn format_bytes(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    format!("{value:.1}{NBSP}{}", UNITS[unit])
 }
 
 impl TunnelStats {
-    /// The `Transfer:` line, Android-style: cumulative totals plus, when
-    /// known, the current rate. `None` if the counters were unreadable, so the
-    /// line is omitted rather than showing a zero that looks like an idle tunnel.
+    /// The transfer line, Android-style: cumulative totals plus, when known,
+    /// the current rate. No prefix: the popup is only 360px wide, and the
+    /// heading bought nothing the arrows do not. `None` if the counters were
+    /// unreadable, so the line is omitted rather than showing a zero that looks
+    /// like an idle tunnel.
     fn transfer_line(&self) -> Option<String> {
         let (rx, tx) = self.counters?;
-        let mut line = format!("Transfer: ↑{} ↓{}", format_bytes(tx), format_bytes(rx));
+        let mut line = format!("↑{} ↓{}", format_bytes(tx), format_bytes(rx));
         if let Some(rate) = self.rate {
             line.push_str(&format!(" · {}/s", format_bytes(rate)));
         }
@@ -1600,15 +1609,16 @@ mod tests {
 
     #[test]
     fn formats_bytes_at_unit_boundaries() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(820), "820 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1024), "1.0 KB");
-        assert_eq!(format_bytes(1536), "1.5 KB");
-        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
-        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GB");
+        // NBSP between value and unit so wrapping can never split them.
+        assert_eq!(format_bytes(0), "0\u{a0}B");
+        assert_eq!(format_bytes(820), "820\u{a0}B");
+        assert_eq!(format_bytes(1023), "1023\u{a0}B");
+        assert_eq!(format_bytes(1024), "1.0\u{a0}KB");
+        assert_eq!(format_bytes(1536), "1.5\u{a0}KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0\u{a0}MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0\u{a0}GB");
         // Never runs off the end of the unit table.
-        assert_eq!(format_bytes(u64::MAX), "16777216.0 TB");
+        assert_eq!(format_bytes(u64::MAX), "16777216.0\u{a0}TB");
     }
 
     #[test]
@@ -1617,7 +1627,7 @@ mod tests {
         s.rate = Some(12 * 1024);
         assert_eq!(
             s.transfer_line().unwrap(),
-            "Transfer: ↑1.2 GB ↓340.0 MB · 12.0 KB/s"
+            "↑1.2\u{a0}GB ↓340.0\u{a0}MB · 12.0\u{a0}KB/s"
         );
     }
 
@@ -1625,7 +1635,7 @@ mod tests {
     fn transfer_line_without_a_rate_omits_it() {
         // No second sample yet: show the totals, not a misleading "0 B/s".
         let s = stats("wg0", Some((2268, 2484)), Instant::now());
-        assert_eq!(s.transfer_line().unwrap(), "Transfer: ↑2.4 KB ↓2.2 KB");
+        assert_eq!(s.transfer_line().unwrap(), "↑2.4\u{a0}KB ↓2.2\u{a0}KB");
     }
 
     #[test]
@@ -1633,7 +1643,10 @@ mod tests {
         // A tunnel that is up but unused genuinely reads 0 (verified live).
         let mut s = stats("wg0", Some((0, 0)), Instant::now());
         s.rate = Some(0);
-        assert_eq!(s.transfer_line().unwrap(), "Transfer: ↑0 B ↓0 B · 0 B/s");
+        assert_eq!(
+            s.transfer_line().unwrap(),
+            "↑0\u{a0}B ↓0\u{a0}B · 0\u{a0}B/s"
+        );
     }
 
     #[test]
@@ -1708,6 +1721,32 @@ mod tests {
     }
 
     #[test]
+    fn byte_values_and_units_never_separate_when_wrapping() {
+        // The popup wraps at spaces; a value split from its unit
+        // (`· 12` / `KB/s`) reads as broken text.
+        for s in [
+            format_bytes(820),
+            format_bytes(1024),
+            format_bytes(1024 * 1024 * 1024),
+            format_bytes(u64::MAX),
+        ] {
+            assert!(!s.contains(' '), "{s}");
+            assert!(s.contains('\u{a0}'), "{s}");
+        }
+        // Space inside format_bytes' return exists only as NBSP, so a
+        // transfer line's normal spaces are the only wrap points.
+        let mut s = stats("wg0", Some((12288, 12288)), Instant::now());
+        s.rate = Some(12288);
+        let line = s.transfer_line().unwrap();
+        let real: Vec<&str> = line.split(' ').collect();
+        // ↑… ↓… · rate → four tokens, so wrapping only ever lands on boundaries
+        assert_eq!(real.len(), 4, "{line}");
+        for token in real {
+            assert!(token.matches('\u{a0}').count() <= 2, "{token}");
+        }
+    }
+
+    #[test]
     fn the_regular_refresh_interval_always_qualifies() {
         // The normal 5 s cadence must never be filtered out by the minimum.
         assert!(MIN_RATE_INTERVAL < NETWORK_REFRESH_INTERVAL);
@@ -1750,7 +1789,7 @@ mod tests {
         assert_eq!(lines[local + 1], CURRENT_DIVIDER);
         assert_eq!(lines[local + 2], "VPN: wg0");
         // 2000 B is 1.95 KB, which rounds to 2.0 at one decimal.
-        assert_eq!(lines[local + 3], "Transfer: ↑2.0 KB ↓1000 B · 128 B/s");
+        assert_eq!(lines[local + 3], "↑2.0\u{a0}KB ↓1000\u{a0}B · 128\u{a0}B/s");
         assert_eq!(lines[local + 4], "IP: 10.65.124.95");
         assert_eq!(lines.len(), local + 5);
     }
@@ -1769,9 +1808,9 @@ mod tests {
         let tip = info_with(vec![a, b]).format_current(Some("x"), "y");
         assert!(tip.contains("VPN: wg0, tun0"), "{tip}");
         // Each block is labelled, and each carries its own totals.
-        assert!(tip.contains("\nwg0\nTransfer: ↑1000 B ↓1000 B"), "{tip}");
-        assert!(tip.contains("\ntun0\nTransfer: ↑4.9 KB ↓4.9 KB"), "{tip}");
-        assert_eq!(tip.matches("Transfer:").count(), 2);
+        assert!(tip.contains("\nwg0\n↑1000\u{a0}B ↓1000\u{a0}B"), "{tip}");
+        assert!(tip.contains("\ntun0\n↑4.9\u{a0}KB ↓4.9\u{a0}KB"), "{tip}");
+        assert_eq!(tip.matches("↓").count(), 2); // one per tunnel
     }
 
     #[test]
@@ -1788,7 +1827,7 @@ mod tests {
         let s = stats("wg0", None, Instant::now());
         let tip = info_with(vec![s]).format_current(Some("x"), "y");
         assert!(tip.contains("VPN: wg0"), "{tip}");
-        assert!(!tip.contains("Transfer:"), "{tip}");
+        assert!(!tip.contains('↑'), "{tip}"); // no transfer line at all
         assert!(!tip.contains("IP: 1"), "{tip}");
     }
 
