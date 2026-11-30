@@ -359,7 +359,12 @@ impl NetworkInfo {
     /// The panel item must stay narrow, so it shows an abbreviated form; this is
     /// where the complete picture goes — every connection, both full IPs, and
     /// tunnel state. Pure, so it is unit-tested like the other formatters.
-    pub fn format_current(&self, public_ip: &str, local_ip: &str) -> String {
+    ///
+    /// `public_ip` is `None` when the Public IP segment is off: the applet
+    /// does not contact external servers for an address the user has hidden, so
+    /// there is nothing to show, and the line is omitted rather than stuck on
+    /// "Loading...".
+    pub fn format_current(&self, public_ip: Option<&str>, local_ip: &str) -> String {
         let mut lines: Vec<String> = Vec::new();
 
         if self.wifi_networks.is_empty() {
@@ -379,7 +384,9 @@ impl NetworkInfo {
             None => lines.push("Default route: —".to_string()),
         }
 
-        lines.push(format!("Public IP: {public_ip}"));
+        if let Some(public_ip) = public_ip {
+            lines.push(format!("Public IP: {public_ip}"));
+        }
         lines.push(format!("Local IP: {local_ip}"));
 
         // VPN last: it is the least glanceable detail, and keeping it below the
@@ -580,7 +587,6 @@ pub struct Window {
     /// the task was dropped before `UpdatePublicIp` arrived (0.5). The timestamp
     /// lets `ip_fetch_in_flight` time the fetch out instead of trusting it forever.
     ip_fetch_started: Option<Instant>,
-    vpn_active: bool,
     /// Stable autosize cache key. `widget::Id::unique()` mints a *new* id every
     /// call, so calling it inside `view()` gave the autosize cache a fresh key
     /// each frame — the cache never hit and entries accumulated (0.3). Created
@@ -605,11 +611,6 @@ pub enum Message {
     /// `None` means the lookup failed.
     UpdatePublicIp(Option<String>),
     UpdateLocalIp(Option<String>),
-    UpdateVpnActive(bool),
-    ProcessVpnAndIp {
-        old_ip: IpState,
-        vpn_active: bool,
-    },
 }
 
 impl cosmic::Application for Window {
@@ -653,8 +654,7 @@ impl cosmic::Application for Window {
                 .iter()
                 .any(|s| s.segment == seg && s.enabled)
         };
-        let (want_public_ip, want_local_ip) =
-            (enabled(Segment::PublicIp), enabled(Segment::LocalIp));
+        let want_public_ip = enabled(Segment::PublicIp);
 
         let window = Window {
             core,
@@ -676,7 +676,6 @@ impl cosmic::Application for Window {
             local_display: IpState::Loading,
             last_ip_refresh: Instant::now() - PUBLIC_IP_REFRESH_INTERVAL,
             ip_fetch_started: None,
-            vpn_active: false,
             autosize_id: widget::Id::unique(),
         };
 
@@ -695,11 +694,13 @@ impl cosmic::Application for Window {
                 cosmic::Action::App(Message::UpdatePublicIp(ip))
             }));
         }
-        if want_local_ip {
-            initial_tasks.push(cosmic::Task::perform(fetch_local_ip(), |ip| {
-                cosmic::Action::App(Message::UpdateLocalIp(ip))
-            }));
-        }
+        // The local IP is also always fetched: the popup's "Current" section shows
+        // it whichever segments are on, and a change of local address is what
+        // triggers a public-IP refetch. It is one getifaddrs call, with no
+        // external traffic.
+        initial_tasks.push(cosmic::Task::perform(fetch_local_ip(), |ip| {
+            cosmic::Action::App(Message::UpdateLocalIp(ip))
+        }));
 
         (window, cosmic::Task::batch(initial_tasks))
     }
@@ -884,7 +885,11 @@ impl cosmic::Application for Window {
         let mut current = widget::Column::new().spacing(spacing.space_xxs);
         for line in self
             .network_info
-            .format_current(self.public_display.display(), self.local_display.display())
+            .format_current(
+                self.segment_enabled(Segment::PublicIp)
+                    .then(|| self.public_display.display()),
+                self.local_display.display(),
+            )
             .lines()
         {
             if line == CURRENT_DIVIDER {
@@ -931,22 +936,6 @@ impl cosmic::Application for Window {
                 }
             })
         }));
-
-        if enabled(Segment::LocalIp) {
-            subscriptions.push(Subscription::run(|| {
-                cosmic::iced::stream::channel(4, move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
-                    // 0.4: was a hardcoded `Duration::from_secs(5)`, a second
-                    // copy of the local-IP interval that could drift from the
-                    // constant. Use the constant.
-                    let mut interval = time::interval(NETWORK_REFRESH_INTERVAL);
-                    loop {
-                        interval.tick().await;
-                        let ip = fetch_local_ip().await;
-                        let _ = channel.send(Message::UpdateLocalIp(ip)).await;
-                    }
-                })
-            }));
-        }
 
         if enabled(Segment::PublicIp) {
             subscriptions.push(Subscription::run(|| {
@@ -1027,9 +1016,16 @@ impl cosmic::Application for Window {
             Message::RefreshNetwork => {
                 if self.last_network_refresh.elapsed() >= NETWORK_REFRESH_INTERVAL {
                     self.last_network_refresh = Instant::now();
-                    return cosmic::Task::perform(fetch_network_info(), |info| {
-                        cosmic::Action::App(Message::UpdateNetworkInfo(info))
-                    });
+                    // The local address rides on the same cycle as the network
+                    // info, replacing its own timer.
+                    return cosmic::Task::batch([
+                        cosmic::Task::perform(fetch_network_info(), |info| {
+                            cosmic::Action::App(Message::UpdateNetworkInfo(info))
+                        }),
+                        cosmic::Task::perform(fetch_local_ip(), |ip| {
+                            cosmic::Action::App(Message::UpdateLocalIp(ip))
+                        }),
+                    ]);
                 }
             }
             Message::RefreshIp => {
@@ -1051,12 +1047,9 @@ impl cosmic::Application for Window {
                 self.network_info = info;
                 let has_vpn_now = !self.network_info.vpn_tunnels.is_empty();
 
-                if had_vpn != has_vpn_now && !self.ip_fetch_in_flight() {
-                    self.begin_ip_fetch();
-                    self.last_ip_refresh = Instant::now();
-                    return cosmic::Task::perform(fetch_public_ip(), |ip| {
-                        cosmic::Action::App(Message::UpdatePublicIp(ip))
-                    });
+                // A tunnel coming or going changes the public address.
+                if had_vpn != has_vpn_now {
+                    return self.refetch_public_ip();
                 }
             }
             Message::UpdatePublicIp(result) => {
@@ -1067,52 +1060,11 @@ impl cosmic::Application for Window {
                 let old_ip = self.local_display.clone();
                 self.local_display = IpState::from_fetch(result);
 
-                return cosmic::Task::perform(
-                    async move {
-                        let vpn_active = is_vpn_active();
-                        (old_ip, vpn_active)
-                    },
-                    |(old_ip, vpn_active)| {
-                        cosmic::Action::App(Message::ProcessVpnAndIp { old_ip, vpn_active })
-                    },
-                );
-            }
-            Message::ProcessVpnAndIp { old_ip, vpn_active } => {
-                let vpn_state_changed = vpn_active != self.vpn_active;
-                self.vpn_active = vpn_active;
-
                 // A change of local address (including regaining one after having
-                // none) means the public address may have changed too. The first
-                // result after startup is not a change, so `Loading` is excluded.
-                let should_refresh = local_ip_change_needs_refresh(&old_ip, &self.local_display)
-                    || vpn_state_changed;
-
-                if vpn_state_changed {
-                    let mut tasks = vec![cosmic::Task::perform(fetch_network_info(), |info| {
-                        cosmic::Action::App(Message::UpdateNetworkInfo(info))
-                    })];
-
-                    if should_refresh && !self.ip_fetch_in_flight() {
-                        self.begin_ip_fetch();
-                        self.last_ip_refresh = Instant::now();
-                        tasks.push(cosmic::Task::perform(fetch_public_ip(), |new_ip| {
-                            cosmic::Action::App(Message::UpdatePublicIp(new_ip))
-                        }));
-                    }
-
-                    return cosmic::Task::batch(tasks);
+                // none) means the public address may have changed too.
+                if local_ip_change_needs_refresh(&old_ip, &self.local_display) {
+                    return self.refetch_public_ip();
                 }
-
-                if should_refresh && !self.ip_fetch_in_flight() {
-                    self.begin_ip_fetch();
-                    self.last_ip_refresh = Instant::now();
-                    return cosmic::Task::perform(fetch_public_ip(), |new_ip| {
-                        cosmic::Action::App(Message::UpdatePublicIp(new_ip))
-                    });
-                }
-            }
-            Message::UpdateVpnActive(active) => {
-                self.vpn_active = active;
             }
             Message::UpdateConfig(mut config) => {
                 // Validate here too, not just in `init`. `watch_config` emits
@@ -1139,6 +1091,30 @@ impl Window {
         if let Ok(context) = cosmic_config::Config::new(APP_ID, NetMonitorConfig::VERSION) {
             let _ = self.config.write_entry(&context);
         }
+    }
+
+    /// Whether a segment is switched on in the config.
+    fn segment_enabled(&self, seg: Segment) -> bool {
+        self.config
+            .segments
+            .iter()
+            .any(|s| s.segment == seg && s.enabled)
+    }
+
+    /// Refetch the public IP now, if it is wanted and no fetch is in flight.
+    ///
+    /// "Wanted" means the Public IP segment is on. With it off the applet makes no
+    /// external requests at all, so a tunnel or address change does not trigger
+    /// one either.
+    fn refetch_public_ip(&mut self) -> cosmic::Task<cosmic::Action<Message>> {
+        if !self.segment_enabled(Segment::PublicIp) || self.ip_fetch_in_flight() {
+            return cosmic::Task::none();
+        }
+        self.begin_ip_fetch();
+        self.last_ip_refresh = Instant::now();
+        cosmic::Task::perform(fetch_public_ip(), |ip| {
+            cosmic::Action::App(Message::UpdatePublicIp(ip))
+        })
     }
 
     /// Whether a public-IP fetch is currently in flight. A fetch is considered
@@ -1292,11 +1268,6 @@ async fn fetch_public_ip() -> Option<String> {
 /// The local IP of the default-route interface. `None` if there is none.
 async fn fetch_local_ip() -> Option<String> {
     get_default_interface_ip().ok()
-}
-
-/// Whether any VPN tunnel is currently up (sysfs, no subprocess).
-fn is_vpn_active() -> bool {
-    !net::vpn_tunnels().is_empty()
 }
 
 /// The shared HTTP client. Building one per lookup discarded the connection pool,
@@ -1463,7 +1434,7 @@ mod tests {
             vpn_stats: vec![],
             default_interface: Some("Wired connection 1".to_string()),
         };
-        let tip = info.format_current("203.0.113.5", "192.168.1.20");
+        let tip = info.format_current(Some("203.0.113.5"), "192.168.1.20");
         assert!(tip.contains("WiFi: Home"), "{tip}");
         assert!(tip.contains("Ethernet: Wired connection 1"), "{tip}");
         assert!(tip.contains("Default route: Wired connection 1"), "{tip}");
@@ -1483,7 +1454,7 @@ mod tests {
             vpn_stats: vec![],
             default_interface: None,
         };
-        let tip = info.format_current(IP_UNAVAILABLE_TEXT, IP_UNAVAILABLE_TEXT);
+        let tip = info.format_current(Some(IP_UNAVAILABLE_TEXT), IP_UNAVAILABLE_TEXT);
         assert!(tip.contains("WiFi: —"), "{tip}");
         assert!(tip.contains("Ethernet: —"), "{tip}");
         assert!(tip.contains("Default route: —"), "{tip}");
@@ -1553,6 +1524,44 @@ mod tests {
         );
     }
 
+    // ---- Current section follows the Public IP segment (Phase 5.3) ---------
+
+    #[test]
+    fn current_omits_public_ip_when_the_segment_is_off() {
+        // With the segment off the applet makes no external request, so there is
+        // no value; the line must be absent, not stuck on "Loading...".
+        let tip = info_with(vec![]).format_current(None, "192.168.1.20");
+        assert!(!tip.contains("Public IP"), "{tip}");
+        assert!(tip.contains("Local IP: 192.168.1.20"), "{tip}");
+    }
+
+    #[test]
+    fn current_shows_public_ip_when_the_segment_is_on() {
+        let tip = info_with(vec![]).format_current(Some("203.0.113.5"), "192.168.1.20");
+        assert!(tip.contains("Public IP: 203.0.113.5"), "{tip}");
+    }
+
+    #[test]
+    fn current_keeps_the_public_ip_line_when_the_lookup_failed() {
+        // Off is not the same as failed: a failed lookup shows the dash.
+        let tip = info_with(vec![]).format_current(Some(IP_UNAVAILABLE_TEXT), "192.168.1.20");
+        assert!(tip.contains("Public IP: —"), "{tip}");
+    }
+
+    #[test]
+    fn current_still_orders_local_ip_before_the_vpn_section() {
+        let mut s = stats("wg0", Some((1, 1)), Instant::now());
+        s.ip = Some("10.0.0.2".parse().unwrap());
+        let tip = info_with(vec![s]).format_current(None, "192.168.1.20");
+        let lines: Vec<&str> = tip.lines().collect();
+        let local = lines
+            .iter()
+            .position(|l| l.starts_with("Local IP"))
+            .unwrap();
+        assert_eq!(lines[local + 1], CURRENT_DIVIDER);
+        assert_eq!(lines[local + 2], "VPN: wg0");
+    }
+
     // ---- IP state (Phase 5.4) ---------------------------------------------
 
     #[test]
@@ -1594,7 +1603,7 @@ mod tests {
 
     #[test]
     fn regaining_an_address_counts_as_a_change() {
-        // ProcessVpnAndIp refetches the public IP when the local address changes,
+        // The local-address handler refetches the public IP when the address changes,
         // except for the first result after startup. Coming back from "none" to a
         // real address is a genuine change and must trigger it.
         let refreshes = local_ip_change_needs_refresh;
@@ -1781,7 +1790,7 @@ mod tests {
         let mut s = stats("wg0", Some((1000, 2000)), Instant::now());
         s.rate = Some(128);
         s.ip = Some("10.65.124.95".parse().unwrap());
-        let tip = info_with(vec![s]).format_current("203.0.113.5", "192.168.1.20");
+        let tip = info_with(vec![s]).format_current(Some("203.0.113.5"), "192.168.1.20");
         let lines: Vec<&str> = tip.lines().collect();
         let local = lines
             .iter()
@@ -1798,7 +1807,7 @@ mod tests {
 
     #[test]
     fn current_without_a_tunnel_has_no_divider() {
-        let tip = info_with(vec![]).format_current("203.0.113.5", "192.168.1.20");
+        let tip = info_with(vec![]).format_current(Some("203.0.113.5"), "192.168.1.20");
         assert!(!tip.contains(CURRENT_DIVIDER), "{tip}");
         assert!(tip.ends_with("VPN: none"), "{tip}");
     }
@@ -1807,7 +1816,7 @@ mod tests {
     fn current_lists_each_tunnel_separately_not_summed() {
         let a = stats("wg0", Some((1000, 1000)), Instant::now());
         let b = stats("tun0", Some((5000, 5000)), Instant::now());
-        let tip = info_with(vec![a, b]).format_current("x", "y");
+        let tip = info_with(vec![a, b]).format_current(Some("x"), "y");
         assert!(tip.contains("VPN: wg0, tun0"), "{tip}");
         // Each block is labelled, and each carries its own totals.
         assert!(tip.contains("\nwg0\nTransfer: ↑1000 B ↓1000 B"), "{tip}");
@@ -1818,7 +1827,7 @@ mod tests {
     #[test]
     fn a_single_tunnel_is_not_labelled_redundantly() {
         let s = stats("wg0", Some((1, 1)), Instant::now());
-        let tip = info_with(vec![s]).format_current("x", "y");
+        let tip = info_with(vec![s]).format_current(Some("x"), "y");
         // "VPN: wg0" already names it; no bare "wg0" line.
         assert!(!tip.lines().any(|l| l == "wg0"), "{tip}");
     }
@@ -1827,7 +1836,7 @@ mod tests {
     fn current_omits_ip_and_transfer_when_unavailable() {
         // Detected, but nothing readable: still listed, nothing invented.
         let s = stats("wg0", None, Instant::now());
-        let tip = info_with(vec![s]).format_current("x", "y");
+        let tip = info_with(vec![s]).format_current(Some("x"), "y");
         assert!(tip.contains("VPN: wg0"), "{tip}");
         assert!(!tip.contains("Transfer:"), "{tip}");
         assert!(!tip.contains("IP: 1"), "{tip}");
@@ -1845,7 +1854,7 @@ mod tests {
             default_interface: Some("enp1s0".to_string()),
         };
         let full = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
-        let tip = info.format_current(full, full);
+        let tip = info.format_current(Some(full), full);
         assert!(tip.contains(full), "{tip}");
     }
 
