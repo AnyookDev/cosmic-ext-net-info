@@ -26,8 +26,9 @@ through the day.
 ## Requirements
 
 - The COSMIC desktop
-- NetworkManager (`nmcli`) and `iproute2` (`ip`) at runtime — both are standard
-  on COSMIC systems
+- NetworkManager, running, for connection names and WiFi SSIDs. Without it the
+  applet still runs, but shows no connection names. No `nmcli` or `ip` binaries
+  are needed
 - Rust **1.71+** to build from source
 
 ## Building
@@ -162,9 +163,17 @@ and is not shown. A tunnel that is up but idle correctly reads `0 B`.
 
 ## How it works
 
-The applet reads system state from `ip` and `nmcli`, and fetches the public IP
-over HTTPS. It spawns no shell — every subprocess is invoked with an argument
-array — and requires no root privileges.
+The applet spawns no subprocesses and requires no root privileges. It reads
+system state directly:
+
+- interface state, VPN tunnels and their byte counters from `/sys/class/net`
+- the default route from `/proc/net/route`
+- interface addresses from `getifaddrs(3)`
+- connection names and WiFi SSIDs from NetworkManager over D-Bus
+
+The public IP is fetched over HTTPS. Because nothing depends on external
+binaries, it works unchanged inside a Flatpak sandbox, whose runtime ships
+neither `ip` nor `nmcli`.
 
 ## Licence
 
