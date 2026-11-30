@@ -428,11 +428,29 @@ impl NetworkInfo {
             (true, true) => offline_text.to_string(),
             (true, false) => eth_part,
             (false, true) => wifi_part,
-            // Single space between WiFi and Ethernet within the network element.
-            // (The ROADMAP noted this used to be two spaces here and three in
-            // the widgets; 3.4 collapsed the widget copies, so this is now the
-            // only inner separator.)
-            (false, false) => format!("{wifi_part} {eth_part}"),
+            // Two spaces between the WiFi and Ethernet groups, one between names
+            // of the same kind (the `join(" ")`s above).
+            //
+            // This is the boundary *between* connection kinds, and it should
+            // read as such: at ~8px, two spaces land on one theme spacing step
+            // (`space_xxs`, the same 8px the Row puts between the panel's
+            // segments), so the kinds look grouped without looking like two
+            // applets. A single space (~4px) read as crowded — visibly tighter
+            // than the gap between the Public IP and Local IP segments — and
+            // gave no signal that `Home*` and `Wired connection 1` were
+            // different kinds of connection.
+            //
+            // This restores the width this join had before Phase 3.5, which
+            // collapsed it to one space only to match the duplicate widget
+            // copies that Phase 3.4 had already removed. The kinds are still
+            // told apart by colour where the user sets an accent, so the
+            // spacing is a hint, not the only cue.
+            //
+            // Plain spaces, not NBSPs: this is a *between-groups* boundary, so
+            // a wrap here is the right place for one to fall (it keeps each
+            // kind's name intact), unlike the value/unit pairs in the transfer
+            // line, which must never break.
+            (false, false) => format!("{wifi_part}  {eth_part}"),
         }
     }
 }
@@ -1378,8 +1396,38 @@ mod tests {
             vpn_stats: vec![],
             default_interface: Some("Home".to_string()),
         };
-        // Two connections -> the default one is marked with `*`.
-        assert_eq!(info.format_networks("Offline"), "Home* Wired connection 1");
+        // Two connections -> the default one is marked with `*`, and the WiFi
+        // and Ethernet groups are separated by two spaces (one kind boundary),
+        // against a single space between names of the same kind.
+        assert_eq!(info.format_networks("Offline"), "Home*  Wired connection 1");
+    }
+
+    #[test]
+    fn network_join_widths_are_kind_aware() {
+        // The kind boundary (WiFi | Ethernet) is two spaces; names of the same
+        // kind are one space apart. This is the item-11 spacing fix: a single
+        // space at the boundary read as crowded next to the 8px the Row puts
+        // between the panel's segments. Pinned because the distinction is
+        // invisible to any test that only checks the names are present.
+        let info = NetworkInfo {
+            wifi_networks: vec!["Home".to_string(), "Guest".to_string()],
+            ethernet_interfaces: vec!["Wired connection 1".to_string()],
+            vpn_tunnels: vec![],
+            vpn_stats: vec![],
+            default_interface: Some("Wired connection 1".to_string()),
+        };
+        let out = info.format_networks("Offline");
+        // Same-kind names: single space, so `Guest` is *not* the default and is
+        // unmarked; `Wired connection 1` is the default and takes the `*`.
+        assert_eq!(out, "Home Guest  Wired connection 1*");
+        assert!(
+            out.contains("Home Guest "),
+            "same-kind join must be one space"
+        );
+        assert!(
+            out.contains("Guest  Wired"),
+            "kind boundary must be two spaces"
+        );
     }
 
     // ---- "Current" section (Phase 3.2, now in the popup) ----------------------------------------------
