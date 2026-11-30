@@ -306,8 +306,39 @@ mod nm {
 ///
 /// `None` if the bus is unavailable (no NetworkManager, or a sandbox without
 /// `--socket=system-bus`). Callers degrade gracefully.
+///
+/// This used to call `zbus::Connection::system()` on every invocation, which is
+/// once per network refresh (every 5 s) plus once per `wifi_ssid` call. Each
+/// call opens a fresh socket, runs the SASL handshake and spawns a zbus executor
+/// task; nothing closed them, so they accumulated. Caching one connection is the
+/// same thing the shared HTTP client below does, and for the same reason.
+///
+/// A cached connection is discarded once it reports `is_closed`, so a dropped
+/// bus is rebuilt rather than wedging every NetworkManager query forever.
 pub async fn system_bus() -> Option<zbus::Connection> {
-    zbus::Connection::system().await.ok()
+    use std::sync::{Mutex, OnceLock};
+
+    static BUS: OnceLock<Mutex<Option<zbus::Connection>>> = OnceLock::new();
+    let slot = BUS.get_or_init(|| Mutex::new(None));
+
+    // Return the cached connection if it is still open. The guard is dropped
+    // before the `await` below, so this future stays `Send`.
+    if let Some(bus) = slot.lock().unwrap().as_ref() {
+        if !bus.is_closed() {
+            return Some(bus.clone());
+        }
+    }
+
+    let bus = zbus::Connection::system().await.ok()?;
+
+    // Another caller may have won the race while we were connecting; keep the
+    // first usable one and hand back a clone either way.
+    let mut guard = slot.lock().unwrap();
+    match guard.as_ref() {
+        Some(existing) if !existing.is_closed() => return Some(existing.clone()),
+        _ => *guard = Some(bus.clone()),
+    }
+    Some(bus)
 }
 
 /// Enumerate active connections over D-Bus. Replaces `nmcli connection show --active`.
@@ -652,5 +683,36 @@ wg0\t00000000\t00000000\t0003";
             device: None,
         };
         assert_eq!(conn.name, "Wired connection 1");
+    }
+
+    // ---- system_bus -------------------------------------------------------
+
+    /// The cached connection must be *reused*, not rebuilt. This is the fix for
+    /// the panel CPU burn: every refresh used to open a new system bus
+    /// connection, and the abandoned ones accumulated.
+    ///
+    /// Skips itself where there is no system bus (a sandbox without
+    /// `--socket=system-bus`, or CI), since the function is documented to
+    /// degrade to `None` there.
+    #[test]
+    fn system_bus_is_reused_across_calls() {
+        // A manual current-thread runtime: `tokio` is declared with only
+        // `rt` + `time`, so `#[tokio::test]` (which needs the `macros` feature)
+        // is not available.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (first, second) = rt.block_on(async {
+            let a = system_bus().await;
+            let b = system_bus().await;
+            (a, b)
+        });
+
+        let (Some(first), Some(second)) = (first, second) else {
+            eprintln!("no system bus available; skipping");
+            return;
+        };
+        // Same unique bus name == the same connection, reused.
+        assert_eq!(first.unique_name(), second.unique_name());
     }
 }
