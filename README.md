@@ -65,30 +65,38 @@ The first build fetches libcosmic from git and takes 10–20 minutes.
 ### Locally (no sudo)
 
 ```bash
-just install
+just rootdir="$HOME" prefix=.local install
 ```
 
 This installs the binary, desktop entry, icon, and metainfo into `~/.local`.
 Make sure `~/.local/bin` is on your `PATH`, then log out and back in so COSMIC
 picks up the applet.
 
-### System-wide
+### System-wide (needs root)
 
 ```bash
-just install-system
+just install
 ```
 
 ### Uninstalling
 
 ```bash
-just uninstall          # local
-just uninstall-system   # system-wide
+just rootdir="$HOME" prefix=.local uninstall   # local
+just uninstall                                 # system-wide
 ```
 
 ### Flatpak
 
-Not yet available — Flatpak packaging is planned (see the roadmap). This section
-will be updated when the Flathub submission lands.
+The Flatpak builds and installs locally from this repository:
+
+```bash
+flatpak-builder --user --force-clean --install --repo=build-repo \
+    build-dir flatpak/io.github.AnyookDev.cosmic-ext-net-info.json
+```
+
+It runs on `org.freedesktop.Platform` 25.08 with the Rust SDK extension — no
+COSMIC runtime needed. Not yet published to Flathub; this section will be
+updated when the submission lands.
 
 ## Configuration
 
