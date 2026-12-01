@@ -1,9 +1,8 @@
 # Network Info
 
 A [COSMIC](https://system76.com/cosmic) panel applet that shows your network
-connection, public IP address, and local IP address, so you can glance at the
-panel and confirm what you are on. VPN tunnel state and live transfer
-are shown in the settings popup, under "Current".
+connection, public IP address, and local IP address. VPN tunnel state and live
+transfer are shown in the settings popup.
 
 Written for people who switch between WiFi, wired Ethernet, and VPN tunnels
 through the day.
@@ -20,8 +19,9 @@ through the day.
 
 ## Screenshot
 
-<!-- TODO: add a panel screenshot once the UI work (Phase 3) lands and a
-     COSMIC session is available to capture one. -->
+Network, Public IP and Local IP segments in the COSMIC panel:
+
+![Network Info in the panel: Cafe_Clients  204.8.96.121  192.168.13.2](screenshot.png)
 
 ## Requirements
 
