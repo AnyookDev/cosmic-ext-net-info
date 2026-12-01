@@ -29,7 +29,7 @@ Network, Public IP and Local IP segments in the COSMIC panel:
 - NetworkManager, running, for connection names and WiFi SSIDs. Without it the
   applet still runs, but shows no connection names. No `nmcli` or `ip` binaries
   are needed
-- Rust **1.71+** to build from source
+- Rust **1.93+** to build from source
 
 ## Building
 
@@ -62,7 +62,21 @@ The first build fetches libcosmic from git and takes 10–20 minutes.
 
 ## Installing
 
-### Locally (no sudo)
+### Prebuilt tarball (no build required)
+
+Each release attaches `cosmic-ext-net-info-0.1.0.tar.gz` alongside its
+`sha256` file. Download both, then:
+
+```bash
+sha256sum -c cosmic-ext-net-info-0.1.0.tar.gz.sha256   # must print OK
+tar -xzf cosmic-ext-net-info-0.1.0.tar.gz
+./cosmic-ext-net-info-0.1.0/install.sh
+```
+
+The installer writes into `~/.local` and needs no root. Then log out and back
+in so COSMIC picks up the applet.
+
+### From source, locally (no sudo)
 
 ```bash
 just rootdir="$HOME" prefix=.local install
