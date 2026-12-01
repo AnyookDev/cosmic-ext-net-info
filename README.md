@@ -1,5 +1,7 @@
 # Network Info
 
+[![CI](https://github.com/AnyookDev/cosmic-ext-net-info/actions/workflows/ci.yml/badge.svg)](https://github.com/AnyookDev/cosmic-ext-net-info/actions/workflows/ci.yml)
+
 A [COSMIC](https://system76.com/cosmic) panel applet that shows your network
 connection, public IP address, and local IP address. VPN tunnel state and live
 transfer are shown in the settings popup.
@@ -9,13 +11,13 @@ through the day.
 
 ## Features
 
-- WiFi and Ethernet connection display, with a `*` marker on the default route
-- Public IP address, fetched over HTTPS with a fallback endpoint
-- Local IP address
+- WiFi and Ethernet connection names in the panel, with a `*` marker on the default route
+- Public IP address and local IP address, each toggleable and accent-colourable
+- IPv6 addresses abbreviated in the panel, shown in full in the popup
 - VPN tunnel detection (WireGuard, OpenVPN, and anything else with a netdev),
   with live transfer totals and rate, shown in the popup
-- Per-element visibility toggles, accent colours, and drag-to-reorder
-- Sensible defaults; the rest is configurable via the config files (below)
+- Drag-to-reorder segments; sensible defaults, with the rest configurable
+  through config files (below)
 
 ## Screenshot
 
@@ -29,15 +31,71 @@ Network, Public IP and Local IP segments in the COSMIC panel:
 - NetworkManager, running, for connection names and WiFi SSIDs. Without it the
   applet still runs, but shows no connection names. No `nmcli` or `ip` binaries
   are needed
-- Rust **1.93+** to build from source
+- Rust **1.93+** — only needed to build from source; the prebuilt installs
+  require neither this nor the build dependencies below
 
-## Building
+## Installing
+
+Every [release](https://github.com/AnyookDev/cosmic-ext-net-info/releases)
+carries two ready-made installs — a Flatpak and a native tarball — each with
+its `sha256` file. No build required for either; see [Building from
+source](#building-from-source) if you would rather compile it.
+
+### Flatpak
+
+```bash
+sha256sum -c cosmic-ext-net-info-0.2.0.flatpak.sha256   # must print OK
+flatpak install --user ./cosmic-ext-net-info-0.2.0.flatpak
+```
+
+The sandboxed install. The `org.freedesktop.Platform` 25.08 runtime is
+fetched automatically if it is missing.
+
+### Tarball (native install)
+
+```bash
+sha256sum -c cosmic-ext-net-info-0.2.0.tar.gz.sha256   # must print OK
+tar -xzf cosmic-ext-net-info-0.2.0.tar.gz
+./cosmic-ext-net-info-0.2.0/install.sh
+```
+
+Runs natively with full access to the host. The installer writes into
+`~/.local` and needs no root.
+
+### Finish either install
+
+Log out and back in so COSMIC picks up the applet, then open the panel
+settings applet picker and add "Network Info".
+
+### Uninstalling
+
+```bash
+flatpak uninstall --user io.github.AnyookDev.cosmic-ext-net-info   # Flatpak
+
+# Tarball / local install (also printed by the installer):
+rm -f ~/.local/bin/cosmic-ext-net-info \
+      ~/.local/share/applications/io.github.AnyookDev.cosmic-ext-net-info.desktop \
+      ~/.local/share/metainfo/io.github.AnyookDev.cosmic-ext-net-info.metainfo.xml \
+      ~/.local/share/icons/hicolor/scalable/apps/io.github.AnyookDev.cosmic-ext-net-info.svg
+
+just rootdir="$HOME" prefix=.local uninstall   # built from source, local
+just uninstall                                 # built from source, system-wide
+```
+
+## Building from source
+
+Only needed if you prefer compiling over the two release artifacts above.
+
+### Tarball (native binary)
 
 The project uses a [`justfile`](https://github.com/casey/just). Install `just`,
 then:
 
 ```bash
-just build   # release build -> target/release/cosmic-ext-net-info
+just                # release build -> target/release/cosmic-ext-net-info
+just test           # run the test suite
+just check          # clippy
+just fmt            # format
 ```
 
 Or without `just`:
@@ -45,6 +103,9 @@ Or without `just`:
 ```bash
 cargo build --release
 ```
+
+Install your build with `just rootdir="$HOME" prefix=.local install` (no sudo)
+or `just install` (system-wide).
 
 ### Build dependencies
 
@@ -60,60 +121,7 @@ sudo apt install build-essential pkg-config \
 
 The first build fetches libcosmic from git and takes 10–20 minutes.
 
-## Installing
-
-### Prebuilt tarball (no build required)
-
-Each release attaches `cosmic-ext-net-info-0.2.0.tar.gz` alongside its
-`sha256` file. Download both, then:
-
-```bash
-sha256sum -c cosmic-ext-net-info-0.2.0.tar.gz.sha256   # must print OK
-tar -xzf cosmic-ext-net-info-0.2.0.tar.gz
-./cosmic-ext-net-info-0.2.0/install.sh
-```
-
-The installer writes into `~/.local` and needs no root. Then log out and back
-in so COSMIC picks up the applet.
-
-### Prebuilt Flatpak (no build required)
-
-Each release also attaches `cosmic-ext-net-info-0.2.0.flatpak` with its
-`sha256` file:
-
-```bash
-sha256sum -c cosmic-ext-net-info-0.2.0.flatpak.sha256   # must print OK
-flatpak install --user ./cosmic-ext-net-info-0.2.0.flatpak
-```
-
-Sandboxed install; the `org.freedesktop.Platform` 25.08 runtime is fetched
-automatically if it is missing. Uninstall with
-`flatpak uninstall --user io.github.AnyookDev.cosmic-ext-net-info`.
-
-### From source, locally (no sudo)
-
-```bash
-just rootdir="$HOME" prefix=.local install
-```
-
-This installs the binary, desktop entry, icon, and metainfo into `~/.local`.
-Make sure `~/.local/bin` is on your `PATH`, then log out and back in so COSMIC
-picks up the applet.
-
-### System-wide (needs root)
-
-```bash
-just install
-```
-
-### Uninstalling
-
-```bash
-just rootdir="$HOME" prefix=.local uninstall   # local
-just uninstall                                 # system-wide
-```
-
-### Flatpak (build from source)
+### Flatpak
 
 To build the Flatpak yourself from this repository instead of installing the
 prebuilt bundle:
@@ -124,9 +132,7 @@ flatpak-builder --user --force-clean --install --repo=build-repo \
 ```
 
 It runs on `org.freedesktop.Platform` 25.08 with the Rust SDK extension — no
-COSMIC runtime needed. Prebuilt bundles for releases are attached to the
-[releases page](https://github.com/AnyookDev/cosmic-ext-net-info/releases)
-(see above); not yet published to Flathub.
+COSMIC runtime needed. Not yet published to Flathub.
 
 ## Configuration
 
@@ -204,9 +210,12 @@ system state directly:
 - interface addresses from `getifaddrs(3)`
 - connection names and WiFi SSIDs from NetworkManager over D-Bus
 
-The public IP is fetched over HTTPS. Because nothing depends on external
-binaries, it works unchanged inside a Flatpak sandbox, whose runtime ships
-neither `ip` nor `nmcli`.
+The public IP is fetched over HTTPS every 30 seconds **while the Public IP
+segment is enabled**, from `checkip.dedyn.io` (deSEC), falling back to
+`am.i.mullvad.net`. Both are third-party services that see your IP address for
+the request; switching the segment off stops all external requests. Because
+nothing else depends on external binaries, the applet works unchanged inside a
+Flatpak sandbox, whose runtime ships neither `ip` nor `nmcli`.
 
 ## Licence
 
