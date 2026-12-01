@@ -64,13 +64,13 @@ The first build fetches libcosmic from git and takes 10–20 minutes.
 
 ### Prebuilt tarball (no build required)
 
-Each release attaches `cosmic-ext-net-info-0.1.0.tar.gz` alongside its
+Each release attaches `cosmic-ext-net-info-0.2.0.tar.gz` alongside its
 `sha256` file. Download both, then:
 
 ```bash
-sha256sum -c cosmic-ext-net-info-0.1.0.tar.gz.sha256   # must print OK
-tar -xzf cosmic-ext-net-info-0.1.0.tar.gz
-./cosmic-ext-net-info-0.1.0/install.sh
+sha256sum -c cosmic-ext-net-info-0.2.0.tar.gz.sha256   # must print OK
+tar -xzf cosmic-ext-net-info-0.2.0.tar.gz
+./cosmic-ext-net-info-0.2.0/install.sh
 ```
 
 The installer writes into `~/.local` and needs no root. Then log out and back
@@ -78,12 +78,12 @@ in so COSMIC picks up the applet.
 
 ### Prebuilt Flatpak (no build required)
 
-Each release also attaches `cosmic-ext-net-info-0.1.0.flatpak` with its
+Each release also attaches `cosmic-ext-net-info-0.2.0.flatpak` with its
 `sha256` file:
 
 ```bash
-sha256sum -c cosmic-ext-net-info-0.1.0.flatpak.sha256   # must print OK
-flatpak install --user ./cosmic-ext-net-info-0.1.0.flatpak
+sha256sum -c cosmic-ext-net-info-0.2.0.flatpak.sha256   # must print OK
+flatpak install --user ./cosmic-ext-net-info-0.2.0.flatpak
 ```
 
 Sandboxed install; the `org.freedesktop.Platform` 25.08 runtime is fetched
