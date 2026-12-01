@@ -76,6 +76,20 @@ tar -xzf cosmic-ext-net-info-0.1.0.tar.gz
 The installer writes into `~/.local` and needs no root. Then log out and back
 in so COSMIC picks up the applet.
 
+### Prebuilt Flatpak (no build required)
+
+Each release also attaches `cosmic-ext-net-info-0.1.0.flatpak` with its
+`sha256` file:
+
+```bash
+sha256sum -c cosmic-ext-net-info-0.1.0.flatpak.sha256   # must print OK
+flatpak install --user ./cosmic-ext-net-info-0.1.0.flatpak
+```
+
+Sandboxed install; the `org.freedesktop.Platform` 25.08 runtime is fetched
+automatically if it is missing. Uninstall with
+`flatpak uninstall --user io.github.AnyookDev.cosmic-ext-net-info`.
+
 ### From source, locally (no sudo)
 
 ```bash
@@ -99,9 +113,10 @@ just rootdir="$HOME" prefix=.local uninstall   # local
 just uninstall                                 # system-wide
 ```
 
-### Flatpak
+### Flatpak (build from source)
 
-The Flatpak builds and installs locally from this repository:
+To build the Flatpak yourself from this repository instead of installing the
+prebuilt bundle:
 
 ```bash
 flatpak-builder --user --force-clean --install --repo=build-repo \
@@ -109,8 +124,9 @@ flatpak-builder --user --force-clean --install --repo=build-repo \
 ```
 
 It runs on `org.freedesktop.Platform` 25.08 with the Rust SDK extension — no
-COSMIC runtime needed. Not yet published to Flathub; this section will be
-updated when the submission lands.
+COSMIC runtime needed. Prebuilt bundles for releases are attached to the
+[releases page](https://github.com/AnyookDev/cosmic-ext-net-info/releases)
+(see above); not yet published to Flathub.
 
 ## Configuration
 
