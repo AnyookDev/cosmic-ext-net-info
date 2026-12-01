@@ -10,7 +10,6 @@ build-dir/
 
 # Personal working notes — not for publication
 ROADMAP.md
-HANDOFF.md
 *.swp
 *.swo
 *~
@@ -18,12 +17,3 @@ HANDOFF.md
 .vscode/
 *.iml
 .DS_Store
-
-# Phase 4 implementation brief (handoff doc)
-PHASE4-BRIEF.md
-
-# Public-IP-stuck investigation brief (handoff doc)
-PUBLIC-IP-BRIEF.md
-
-# Draft cosmic-comp bug report (working doc)
-COSMIC-COMP-BUG-REPORT.md
