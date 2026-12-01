@@ -128,7 +128,7 @@ prebuilt bundle:
 
 ```bash
 flatpak-builder --user --force-clean --install --repo=build-repo \
-    build-dir flatpak/io.github.AnyookDev.cosmic-ext-net-info.json
+    build-dir io.github.AnyookDev.cosmic-ext-net-info.json
 ```
 
 It runs on `org.freedesktop.Platform` 25.08 with the Rust SDK extension — no

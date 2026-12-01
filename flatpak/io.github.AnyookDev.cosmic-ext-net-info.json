@@ -14,8 +14,7 @@
         "--filesystem=xdg-config/cosmic:rw",
         "--talk-name=com.system76.CosmicSettingsDaemon",
         "--talk-name=com.system76.CosmicSettingsDaemon.*",
-        "--system-talk-name=org.freedesktop.NetworkManager",
-        "--talk-name=org.freedesktop.portal.Desktop"
+        "--system-talk-name=org.freedesktop.NetworkManager"
     ],
     "build-options": {
         "append-path": "/usr/lib/sdk/rust-stable/bin",
