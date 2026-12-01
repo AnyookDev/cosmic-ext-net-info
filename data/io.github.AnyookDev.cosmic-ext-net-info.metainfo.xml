@@ -30,6 +30,12 @@
     <id>com.system76.CosmicApplet</id>
     <binary>cosmic-ext-net-info</binary>
   </provides>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/AnyookDev/cosmic-ext-net-info/v0.1.0/screenshot.png</image>
+      <caption>Network, Public IP and Local IP segments in the COSMIC panel.</caption>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">io.github.AnyookDev.cosmic-ext-net-info.desktop</launchable>
   <url type="homepage">https://github.com/AnyookDev/cosmic-ext-net-info</url>
   <url type="bugtracker">https://github.com/AnyookDev/cosmic-ext-net-info/issues</url>
