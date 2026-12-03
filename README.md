@@ -23,7 +23,7 @@ through the day.
 
 Network, Public IP and Local IP segments in the COSMIC panel:
 
-![Network Info in the panel: Cafe_Clients  204.8.96.121  192.168.13.2](screenshot.png)
+![Network Info in the panel: Cafe_Clients  185.213.154.180  192.168.13.2](screenshot.png)
 
 ## Requirements
 
