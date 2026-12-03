@@ -10,7 +10,7 @@ StartupNotify=true
 NoDisplay=true
 X-CosmicApplet=true
 X-CosmicHoverPopup=End
-# Overflow behaviour.
+# Overflow behavior.
 #
 # cosmic-panel decides how an applet yields space by which keys are present
 # (cosmic-panel-bin/src/space/layout.rs:1196-1210):
@@ -21,8 +21,8 @@ X-CosmicHoverPopup=End
 # Phase 3.6 added `X-OverflowMinSize` + `X-CosmicShrinkable` on the reasoning
 # that shrinking suits a text applet. That was wrong in practice: a shrunk
 # applet keeps its natural content width inside a smaller slot, so it overlaps
-# and crowds its neighbours. Moving does not have that problem. Reverted to
-# the pre-Phase-3 behaviour, which is what the applet shipped with and works.
+# and crowds its neighbors. Moving does not have that problem. Reverted to
+# the pre-Phase-3 behavior, which is what the applet shipped with and works.
 #
 # Do not re-add `X-OverflowMinSize` without re-testing under real panel
 # pressure: the crowding is not visible until the panel is actually full.

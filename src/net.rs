@@ -224,7 +224,7 @@ unsafe fn sockaddr_to_ip(addr: *const libc::sockaddr) -> Option<IpAddr> {
 }
 
 /// The IPv4 or IPv6 address of `iface`, preferring IPv4 (the applet's historical
-/// behaviour and the more useful address to show).
+/// behavior and the more useful address to show).
 pub fn interface_ip(iface: &str) -> Option<IpAddr> {
     let addrs: Vec<IpAddr> = interface_addresses()
         .into_iter()

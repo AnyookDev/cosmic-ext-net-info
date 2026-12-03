@@ -40,6 +40,12 @@
   <url type="homepage">https://github.com/AnyookDev/cosmic-ext-net-info</url>
   <url type="bugtracker">https://github.com/AnyookDev/cosmic-ext-net-info/issues</url>
   <releases>
+    <release version="0.3.0" date="2026-12-02">
+      <description>
+        <p>Packaging: the Flatpak manifest now builds from a pinned Git source,
+        ready for submission to the COSMIC Flatpak repository.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-01">
       <description>
         <p>Documentation: the README now covers installing the prebuilt Flatpak

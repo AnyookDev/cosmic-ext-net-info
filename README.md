@@ -12,7 +12,7 @@ through the day.
 ## Features
 
 - WiFi and Ethernet connection names in the panel, with a `*` marker on the default route
-- Public IP address and local IP address, each toggleable and accent-colourable
+- Public IP address and local IP address, each toggleable and accent-colorable
 - IPv6 addresses abbreviated in the panel, shown in full in the popup
 - VPN tunnel detection (WireGuard, OpenVPN, and anything else with a netdev),
   with live transfer totals and rate, shown in the popup
@@ -44,8 +44,8 @@ source](#building-from-source) if you would rather compile it.
 ### Flatpak
 
 ```bash
-sha256sum -c cosmic-ext-net-info-0.2.0.flatpak.sha256   # must print OK
-flatpak install --user ./cosmic-ext-net-info-0.2.0.flatpak
+sha256sum -c cosmic-ext-net-info-0.3.0.flatpak.sha256   # must print OK
+flatpak install --user ./cosmic-ext-net-info-0.3.0.flatpak
 ```
 
 The sandboxed install. The `org.freedesktop.Platform` 25.08 runtime is
@@ -54,9 +54,9 @@ fetched automatically if it is missing.
 ### Tarball (native install)
 
 ```bash
-sha256sum -c cosmic-ext-net-info-0.2.0.tar.gz.sha256   # must print OK
-tar -xzf cosmic-ext-net-info-0.2.0.tar.gz
-./cosmic-ext-net-info-0.2.0/install.sh
+sha256sum -c cosmic-ext-net-info-0.3.0.tar.gz.sha256   # must print OK
+tar -xzf cosmic-ext-net-info-0.3.0.tar.gz
+./cosmic-ext-net-info-0.3.0/install.sh
 ```
 
 Runs natively with full access to the host. The installer writes into
@@ -132,13 +132,19 @@ flatpak-builder --user --force-clean --install --repo=build-repo \
 ```
 
 It runs on `org.freedesktop.Platform` 25.08 with the Rust SDK extension — no
-COSMIC runtime needed. Not yet published to Flathub.
+COSMIC runtime needed.
+
+The manifest at the repository root carries a `dir` source so it builds from
+this checkout. The copy submitted to the
+[COSMIC Flatpak repository](https://github.com/pop-os/cosmic-flatpak) replaces
+that source with a pinned `git` source (repository URL, release tag, and
+commit), so the build is reproducible and offline.
 
 ## Configuration
 
 Left-click the applet to open its settings. That covers the common cases:
 which elements are shown, their order (drag a row to move it), and each
-element's accent colour.
+element's accent color.
 
 Everything else lives in config files. COSMIC stores config as **one file per
 key**, not a single file — each key is pretty-printed RON in its own
@@ -164,7 +170,7 @@ Each entry in `segments` has:
 |-------|------|---------|
 | `segment` | enum | `Network`, `PublicIp`, or `LocalIp` |
 | `enabled` | bool | Whether it appears in the panel |
-| `accent` | bool | Whether it is accent-coloured |
+| `accent` | bool | Whether it is accent-colored |
 
 The **order of `segments` is the order they appear in the panel**. The default
 is `Network, PublicIp, LocalIp` with only `PublicIp` enabled.
@@ -173,7 +179,7 @@ is `Network, PublicIp, LocalIp` with only `PublicIp` enabled.
 so it appears only in the popup's "Current" section (click the applet), listed
 last below the IP addresses, with each tunnel's transfer totals, current rate
 and address. The section refreshes about every five seconds while the popup is
-open. There is no VPN entry to enable, disable, reorder, or recolour.
+open. There is no VPN entry to enable, disable, reorder, or recolor.
 
 A malformed `segments` list is repaired on load rather than rejected:
 duplicates are dropped (keeping the first), and any missing segment is appended
@@ -187,7 +193,7 @@ between releases.
 
 ## Known limitations
 
-**VPN detection is by interface name.** A tunnel is recognised if its interface
+**VPN detection is by interface name.** A tunnel is recognized if its interface
 is up and named `wg*`, `tun*` or `tap*`. That covers WireGuard (wg-quick or
 NetworkManager) and OpenVPN. It does **not** detect products that name their
 interface differently, such as Tailscale (`tailscale0`), ZeroTier (`zt*`),
@@ -217,6 +223,6 @@ the request; switching the segment off stops all external requests. Because
 nothing else depends on external binaries, the applet works unchanged inside a
 Flatpak sandbox, whose runtime ships neither `ip` nor `nmcli`.
 
-## Licence
+## License
 
 GPL-3.0-only. See [LICENSE](LICENSE).

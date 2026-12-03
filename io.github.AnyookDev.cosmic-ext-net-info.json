@@ -36,9 +36,8 @@
             ],
             "sources": [
                 {
-                    "type": "archive",
-                    "url": "https://github.com/AnyookDev/cosmic-ext-net-info/archive/f98f81b925344e49a9dbbab9233eb21910db92ad.tar.gz",
-                    "sha256": "5548961062e23c9893d49585ec944c431f1ef3bc9435e255b7ea17bc0008930c"
+                    "type": "dir",
+                    "path": "./"
                 },
                 "flatpak/cargo-sources.json"
             ]

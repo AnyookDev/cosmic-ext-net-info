@@ -58,7 +58,7 @@ impl Segment {
         matches!(self, Segment::PublicIp)
     }
 
-    /// Whether this segment is accent-coloured by default.
+    /// Whether this segment is accent-colored by default.
     pub fn default_accent(self) -> bool {
         matches!(self, Segment::Network | Segment::PublicIp)
     }
@@ -372,10 +372,10 @@ impl NetworkInfo {
 
             // Per-tunnel detail (not summed: a total would hide which tunnel is
             // carrying traffic). With one tunnel the lines stand alone; with
-            // several each block is labelled with the tunnel's name.
-            let labelled = self.vpn_stats.len() > 1;
+            // several each block is labeled with the tunnel's name.
+            let labeled = self.vpn_stats.len() > 1;
             for stats in &self.vpn_stats {
-                if labelled {
+                if labeled {
                     lines.push(stats.name.clone());
                 }
                 if let Some(transfer) = stats.transfer_line() {
@@ -443,7 +443,7 @@ impl NetworkInfo {
             // This restores the width this join had before Phase 3.5, which
             // collapsed it to one space only to match the duplicate widget
             // copies that Phase 3.4 had already removed. The kinds are still
-            // told apart by colour where the user sets an accent, so the
+            // told apart by color where the user sets an accent, so the
             // spacing is a hint, not the only cue.
             //
             // Plain spaces, not NBSPs: this is a *between-groups* boundary, so
@@ -474,7 +474,7 @@ const GRIP_ICON: &[u8] = include_bytes!("../data/icons/grip-lines-symbolic.svg")
 /// A hairline outline for a draggable item row (Phase 3.4).
 ///
 /// Follows libcosmic's own convention (see `spin_button::container_style`):
-/// the border uses the theme's component border colour, and is thickened only
+/// the border uses the theme's component border color, and is thickened only
 /// under high contrast. That keeps the row visible in every theme without
 /// drawing a heavy box.
 fn item_outline(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
@@ -591,7 +591,7 @@ pub enum Message {
     PopupClosed(Id),
     /// Enable/disable one segment (Phase 3.4).
     ToggleSegment(Segment),
-    /// Accent-colour one segment.
+    /// Accent-color one segment.
     ToggleSegmentAccent(Segment),
     /// A drag-reorder finished; carries the new segment order (Phase 3.4).
     ReorderSegments(Vec<Segment>),
@@ -717,7 +717,7 @@ impl cosmic::Application for Window {
             //
             // Show the applet's own icon at the panel's normal applet size
             // instead: it is the icon the panel picker shows, so it is
-            // recognisable, and at this size it is comfortably clickable.
+            // recognizable, and at this size it is comfortably clickable.
             let (w, h) = self.core.applet.suggested_size(true);
             widget::icon::from_name(Self::APP_ID)
                 .size(w.max(16))
@@ -740,7 +740,7 @@ impl cosmic::Application for Window {
             // user's density setting rather than being a fixed pixel value.
             //
             // There is deliberately no separator between items: the accent
-            // colours already tell them apart, and items can be freely ordered,
+            // colors already tell them apart, and items can be freely ordered,
             // so no pairing can be assumed.
             let mut row = widget::Row::new().spacing(cosmic::theme::spacing().space_xxs);
             for el in elements {
@@ -790,10 +790,10 @@ impl cosmic::Application for Window {
         // undifferentiated field, and nothing signals that they are separate
         // items that can be dragged.
         //
-        // The accent control is a *labelled checkbox*, not a colour swatch.
+        // The accent control is a *labeled checkbox*, not a color swatch.
         // The previous swatch was confusing because the visibility toggler's
-        // "on" state is itself the theme accent colour (see the Toggler style
-        // in libcosmic), so two controls showed the same colour for different
+        // "on" state is itself the theme accent color (see the Toggler style
+        // in libcosmic), so two controls showed the same color for different
         // reasons. A checkbox with a word next to it cannot be misread.
         //
         // Each row is `Length::Fill` on purpose: `ReorderableFlexRow` wraps when
@@ -842,7 +842,7 @@ impl cosmic::Application for Window {
                 .width(Length::Fill);
 
             // Outline each row so the items are visibly distinct and obviously
-            // draggable. Uses the theme's divider colour at hairline width, and
+            // draggable. Uses the theme's divider color at hairline width, and
             // thickens it only under high contrast, so it stays subtle.
             let row = widget::container(row)
                 .class(cosmic::theme::Container::custom(item_outline))
@@ -1941,14 +1941,14 @@ mod tests {
         let b = stats("tun0", Some((5000, 5000)), Instant::now());
         let tip = info_with(vec![a, b]).format_current(Some("x"), "y");
         assert!(tip.contains("VPN: wg0, tun0"), "{tip}");
-        // Each block is labelled, and each carries its own totals.
+        // Each block is labeled, and each carries its own totals.
         assert!(tip.contains("\nwg0\n↑1000\u{a0}B ↓1000\u{a0}B"), "{tip}");
         assert!(tip.contains("\ntun0\n↑4.9\u{a0}KB ↓4.9\u{a0}KB"), "{tip}");
         assert_eq!(tip.matches("↓").count(), 2); // one per tunnel
     }
 
     #[test]
-    fn a_single_tunnel_is_not_labelled_redundantly() {
+    fn a_single_tunnel_is_not_labeled_redundantly() {
         let s = stats("wg0", Some((1, 1)), Instant::now());
         let tip = info_with(vec![s]).format_current(Some("x"), "y");
         // "VPN: wg0" already names it; no bare "wg0" line.
