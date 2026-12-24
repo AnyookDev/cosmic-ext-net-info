@@ -7,19 +7,20 @@
   <name>Network Info</name>
   <summary>Display network, VPN, and IP address information</summary>
   <description>
-    <p>A COSMIC desktop applet that displays network connection status, VPN tunnels, public IP address, and local IP address in the panel.</p>
+    <p>A COSMIC desktop applet that displays network connection, public IP address, and local IP address in the panel, with VPN tunnel state and live transfer in the popup.</p>
     <p>Features:</p>
     <ul>
-      <li>WiFi and Ethernet connection display</li>
-      <li>VPN tunnel detection (WireGuard, OpenVPN)</li>
-      <li>Public IP address fetching</li>
-      <li>Local IP address display</li>
-      <li>Configurable display modes and accent colors</li>
+      <li>WiFi and Ethernet connection names in the panel, with a * marker on the default route</li>
+      <li>Public IP address and local IP address, each toggleable and accent-colorable</li>
+      <li>IPv6 addresses abbreviated in the panel, shown in full in the popup</li>
+      <li>VPN tunnel detection (WireGuard, OpenVPN, and anything else with a netdev), with live transfer totals and rate, shown in the popup</li>
+      <li>Drag-to-reorder panel segments; sensible defaults, with the rest configurable through config files</li>
     </ul>
   </description>
   <developer id="io.github.anyookdev">
     <name>AnyookDev</name>
   </developer>
+  <developer_name>AnyookDev</developer_name>
   <content_rating type="oars-1.1" />
   <icon type="stock">io.github.AnyookDev.cosmic-ext-net-info</icon>
   <categories>
@@ -32,7 +33,7 @@
   </provides>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/AnyookDev/cosmic-ext-net-info/v0.1.0/screenshot.png</image>
+      <image>https://raw.githubusercontent.com/AnyookDev/cosmic-ext-net-info/v0.3.1/screenshot.png</image>
       <caption>Network, Public IP and Local IP segments in the COSMIC panel.</caption>
     </screenshot>
   </screenshots>
@@ -40,6 +41,13 @@
   <url type="homepage">https://github.com/AnyookDev/cosmic-ext-net-info</url>
   <url type="bugtracker">https://github.com/AnyookDev/cosmic-ext-net-info/issues</url>
   <releases>
+    <release version="0.3.1" date="2026-12-24">
+      <description>
+        <p>Flatpak: bundle COSMIC theme defaults so accent-colored panel text
+        follows the system accent color, including on fresh installs.</p>
+        <p>Metadata: refresh the Store feature list and screenshot.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-02">
       <description>
         <p>Packaging: the Flatpak manifest now builds from a pinned Git source,

@@ -44,8 +44,8 @@ source](#building-from-source) if you would rather compile it.
 ### Flatpak
 
 ```bash
-sha256sum -c cosmic-ext-net-info-0.3.0.flatpak.sha256   # must print OK
-flatpak install --user ./cosmic-ext-net-info-0.3.0.flatpak
+sha256sum -c cosmic-ext-net-info-0.3.1.flatpak.sha256   # must print OK
+flatpak install --user ./cosmic-ext-net-info-0.3.1.flatpak
 ```
 
 The sandboxed install. The `org.freedesktop.Platform` 25.08 runtime is
@@ -54,9 +54,9 @@ fetched automatically if it is missing.
 ### Tarball (native install)
 
 ```bash
-sha256sum -c cosmic-ext-net-info-0.3.0.tar.gz.sha256   # must print OK
-tar -xzf cosmic-ext-net-info-0.3.0.tar.gz
-./cosmic-ext-net-info-0.3.0/install.sh
+sha256sum -c cosmic-ext-net-info-0.3.1.tar.gz.sha256   # must print OK
+tar -xzf cosmic-ext-net-info-0.3.1.tar.gz
+./cosmic-ext-net-info-0.3.1/install.sh
 ```
 
 Runs natively with full access to the host. The installer writes into
